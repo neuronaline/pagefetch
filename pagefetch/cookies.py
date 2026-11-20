@@ -142,9 +142,16 @@ class CookieProfile:
     id: str
     records: tuple[CookieRecord, ...]
     domains: frozenset[str]
+    ephemeral_clearance: bool = False
 
     @classmethod
-    def from_records(cls, records: Iterable[CookieRecord], *, salt: int = 0) -> CookieProfile:
+    def from_records(
+        cls,
+        records: Iterable[CookieRecord],
+        *,
+        salt: int = 0,
+        ephemeral_clearance: bool = False,
+    ) -> CookieProfile:
         # Last-record-wins within a single profile while preserving first-seen key order.
         deduped: dict[tuple[str | None, str, str], CookieRecord] = {}
         for rec in records:
@@ -159,6 +166,7 @@ class CookieProfile:
             id=_profile_digest(rec_tuple, salt=salt),
             records=rec_tuple,
             domains=frozenset(sites),
+            ephemeral_clearance=ephemeral_clearance,
         )
 
     def match_for_url(
@@ -299,6 +307,7 @@ class CookiePool:
         "_sticky_by_site",
         "_cooldown_until",
         "_failure_counts",
+        "_clearance_by_site",
     )
 
     def __init__(self, profiles: Iterable[CookieProfile] = ()) -> None:
@@ -308,6 +317,7 @@ class CookiePool:
         self._sticky_by_site: dict[str, str] = {}
         self._cooldown_until: dict[str, float] = {}
         self._failure_counts: dict[str, int] = {}
+        self._clearance_by_site: dict[str, CookieProfile] = {}
 
     @classmethod
     def from_any(
@@ -370,6 +380,38 @@ class CookiePool:
             for r in profile.records
         )
 
+    def _eligible_clearance_locked(
+        self,
+        url: str,
+        site: str,
+        now_wall: float,
+        now_mono: float,
+        excluded: set[str] | None = None,
+    ) -> CookieProfile | None:
+        prof = self._clearance_by_site.get(site)
+        if prof is None:
+            return None
+        if not self._is_profile_eligible(prof, url, site, now_wall):
+            self._clearance_by_site.pop(site, None)
+            self._cooldown_until.pop(prof.id, None)
+            self._failure_counts.pop(prof.id, None)
+            return None
+        if excluded and prof.id in excluded:
+            return None
+        if now_mono < self._cooldown_until.get(prof.id, 0.0):
+            return None
+        return prof
+
+    def clearance_for_url(self, url: str) -> CookieProfile | None:
+        """Return active ephemeral clearance cookies for *url*'s site, if any."""
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        site = registrable_host(url) or (urlsplit(url).hostname or "").lower()
+        if not site:
+            return None
+        with self._lock:
+            return self._eligible_clearance_locked(url, site, now_wall, now_mono)
+
     def acquire(
         self,
         url: str,
@@ -384,12 +426,14 @@ class CookiePool:
         excluded = exclude_ids or set()
 
         with self._lock:
-            if not self._profiles:
-                return None
-            eligible = [
-                p for p in self._profiles if self._is_profile_eligible(p, url, site, now_wall)
-            ]
+            eligible = (
+                [p for p in self._profiles if self._is_profile_eligible(p, url, site, now_wall)]
+                if self._profiles
+                else []
+            )
             if not eligible:
+                if site:
+                    return self._eligible_clearance_locked(url, site, now_wall, now_mono, excluded)
                 return None
 
             healthy_ids = {
@@ -429,11 +473,17 @@ class CookiePool:
             return chosen
 
     def report_failure(self, profile_id: str, *, cooldown_seconds: float = 120.0) -> None:
-        """Put *profile_id* on exponential cooldown after a block/challenge."""
-        if cooldown_seconds <= 0:
-            return
+        """Put *profile_id* on exponential cooldown (or evict rejected clearance cookies)."""
         now_mono = time.monotonic()
         with self._lock:
+            for site, prof in list(self._clearance_by_site.items()):
+                if prof.id == profile_id:
+                    del self._clearance_by_site[site]
+                    self._cooldown_until.pop(profile_id, None)
+                    self._failure_counts.pop(profile_id, None)
+                    return
+            if cooldown_seconds <= 0:
+                return
             failures = self._failure_counts.get(profile_id, 0) + 1
             self._failure_counts[profile_id] = failures
             duration = min(cooldown_seconds * (2 ** (failures - 1)), 1800.0)
@@ -448,6 +498,16 @@ class CookiePool:
             self._failure_counts.pop(profile_id, None)
             self._cooldown_until.pop(profile_id, None)
 
+    def has_untried_eligible(self, url: str, exclude_ids: set[str]) -> bool:
+        """Return True if at least one untried user profile applies to *url*."""
+        now_wall = time.time()
+        site = registrable_host(url) or (urlsplit(url).hostname or "").lower()
+        with self._lock:
+            return any(
+                p.id not in exclude_ids and self._is_profile_eligible(p, url, site, now_wall)
+                for p in self._profiles
+            )
+
     def stats(self) -> dict[str, int]:
         """Return pool health summary counts."""
         now_mono = time.monotonic()
@@ -458,8 +518,85 @@ class CookiePool:
             )
             return {"total": total, "healthy": total - cooling, "cooling_down": cooling}
 
+    def upsert_clearance_cookies(
+        self,
+        url: str,
+        playwright_cookies: Sequence[Mapping[str, Any]],
+        *,
+        exclude_records: Iterable[CookieRecord] = (),
+    ) -> int:
+        """Store or refresh ephemeral challenge clearance cookies captured for *url*'s site."""
+        if not playwright_cookies:
+            return 0
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            return 0
+        site = registrable_host(url) or host
+        now_wall = time.time()
+        with self._lock:
+            pool_user_records = [
+                rec
+                for prof in self._profiles
+                if self._is_profile_eligible(prof, url, site, now_wall)
+                for rec in prof.records
+            ]
+        all_excluded = (*pool_user_records, *exclude_records)
+        excluded_keys = {
+            (r.domain, r.path, r.name) for r in all_excluded
+        }
+        excluded_unscoped = {r.name for r in all_excluded if r.domain is None}
+
+        records: list[CookieRecord] = []
+        for entry in playwright_cookies:
+            if not isinstance(entry, Mapping):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            raw_domain = str(entry.get("domain") or "").strip().lower()
+            if not raw_domain:
+                continue
+            clean_domain = raw_domain.lstrip(".")
+            cookie_site = registrable_host(f"https://{clean_domain}") or clean_domain
+            if cookie_site != site and not _domain_matches(host, clean_domain, host_only=not raw_domain.startswith(".")):
+                continue
+            exp_val = _parse_cookie_expiry(entry.get("expires"))
+            if exp_val is not None and exp_val <= now_wall:
+                continue
+            rec = CookieRecord(
+                name=name,
+                value=str(entry.get("value", "")),
+                domain=raw_domain,
+                path=str(entry.get("path") or "/"),
+                secure=bool(entry.get("secure", False)),
+                http_only=bool(entry.get("httpOnly", entry.get("http_only", False))),
+                same_site=_normalize_same_site(entry.get("sameSite") or entry.get("same_site")),
+                expires=exp_val,
+                host_only=not raw_domain.startswith("."),
+            )
+            if (rec.domain, rec.path, rec.name) in excluded_keys or rec.name in excluded_unscoped:
+                continue
+            records.append(rec)
+
+        if not records:
+            return 0
+
+        with self._lock:
+            prev = self._clearance_by_site.get(site)
+            if prev is not None:
+                self._cooldown_until.pop(prev.id, None)
+                self._failure_counts.pop(prev.id, None)
+            prof = CookieProfile.from_records(
+                records,
+                salt=0,
+                ephemeral_clearance=True,
+            )
+            self._clearance_by_site[site] = prof
+        return len(prof.records)
+
     def cache_token_for_url(self, url: str) -> str | None:
-        """Return a deterministic cache-key token for profiles matching *url*, or ``None``."""
+        """Return a deterministic cache-key token for user profiles matching *url*, or ``None``."""
         now_wall = time.time()
         site = registrable_host(url) or (urlsplit(url).hostname or "").lower()
         with self._lock:
@@ -527,6 +664,7 @@ class CookieSession:
         "current",
         "tried_ids",
         "_raw_current_id",
+        "_clearance_id",
     )
 
     def __init__(
@@ -550,10 +688,19 @@ class CookieSession:
         if raw is not None:
             self.tried_ids.add(raw.id)
         self._raw_current_id = raw.id if raw is not None else None
+        self._clearance_id: str | None = None
         self.current = self._compose(raw)
 
     def _compose(self, profile: CookieProfile | None) -> CookieProfile | None:
+        self._clearance_id = None
         composed = self.base_profile
+        if profile is not None and profile.ephemeral_clearance:
+            self._clearance_id = profile.id
+        elif profile is not None:
+            clearance = self.pool.clearance_for_url(self.url)
+            if clearance is not None:
+                self._clearance_id = clearance.id
+                composed = clearance.overlay(composed) if composed is not None else clearance
         if profile is not None:
             composed = composed.overlay(profile) if composed is not None else profile
         if self.per_call_overlay is not None:
@@ -564,9 +711,21 @@ class CookieSession:
             )
         return composed
 
+    @property
+    def has_alternatives(self) -> bool:
+        """Return True if rotating could yield another user profile or drop stale clearance."""
+        if self._clearance_id is not None and self._raw_current_id != self._clearance_id:
+            return True
+        if self._raw_current_id is None:
+            return False
+        return self.pool.has_untried_eligible(self.url, self.tried_ids)
+
     def rotate(self, _attempt: int = 1) -> CookieProfile | None:
-        if self._raw_current_id is not None:
+        if self._clearance_id is not None:
+            self.pool.report_failure(self._clearance_id, cooldown_seconds=self.cooldown)
+        if self._raw_current_id is not None and self._raw_current_id != self._clearance_id:
             self.pool.report_failure(self._raw_current_id, cooldown_seconds=self.cooldown)
+        self._clearance_id = None
         nxt = self.pool.acquire(self.url, rotation="rotate", exclude_ids=self.tried_ids)
         if nxt is not None:
             self.tried_ids.add(nxt.id)
@@ -575,12 +734,15 @@ class CookieSession:
         return self.current
 
     def finalize(self, *, success: bool, blocked: bool = False) -> None:
-        if self._raw_current_id is None:
-            return
         if success:
-            self.pool.report_success(self._raw_current_id)
-        elif blocked:
-            self.pool.report_failure(self._raw_current_id, cooldown_seconds=self.cooldown)
+            if self._raw_current_id is not None:
+                self.pool.report_success(self._raw_current_id)
+            return
+        if blocked:
+            if self._clearance_id is not None:
+                self.pool.report_failure(self._clearance_id, cooldown_seconds=self.cooldown)
+            if self._raw_current_id is not None and self._raw_current_id != self._clearance_id:
+                self.pool.report_failure(self._raw_current_id, cooldown_seconds=self.cooldown)
 
 
 

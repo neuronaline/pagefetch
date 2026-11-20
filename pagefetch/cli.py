@@ -195,6 +195,28 @@ def build_parser() -> argparse.ArgumentParser:
             "(e.g. '*api*'). Omitting PATTERN captures all traffic."
         ),
     )
+    parser.add_argument(
+        "--solver",
+        metavar="SPEC",
+        default=argparse.SUPPRESS,
+        help=(
+            "Challenge solver: auto | none | capsolver | 2captcha | comma-separated "
+            "fallback order (default: auto)"
+        ),
+    )
+    parser.add_argument(
+        "--solver-timeout",
+        metavar="DURATION",
+        default=argparse.SUPPRESS,
+        help="Per-challenge solver timeout, e.g. 90s, 2m (default: 120s)",
+    )
+    parser.add_argument(
+        "--max-solver-calls",
+        type=int,
+        metavar="N",
+        default=argparse.SUPPRESS,
+        help="Maximum challenge solver calls allowed across this batch",
+    )
     return parser
 
 
@@ -320,7 +342,12 @@ async def run_batch(
         return 0
     success_count = sum(1 for r in results if r.success)
     cache_count = sum(1 for r in results if r.from_cache)
-    print(f"pagefetch: {total} URL(s) — {success_count} succeeded ({cache_count} from cache), {total - success_count} failed", file=sys.stderr)
+    solved_count = sum(1 for r in results if not r.from_cache and r.solver_info and r.solver_info.solved)
+    solved_note = f", {solved_count} solved" if solved_count > 0 else ""
+    print(
+        f"pagefetch: {total} URL(s) — {success_count} succeeded ({cache_count} from cache{solved_note}), {total - success_count} failed",
+        file=sys.stderr,
+    )
     if success_count == 0:
         return 1
     if success_count < total:

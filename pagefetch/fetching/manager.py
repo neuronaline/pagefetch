@@ -27,6 +27,7 @@ from ..proxy.providers import (
     make_domain_session,
     make_random_session,
 )
+from ..solver.providers import SolverChain
 from ..utils.urls import registrable_host
 from .browser import BrowserFetcher, BrowserResponse
 
@@ -39,8 +40,16 @@ _CACHE_CLOSE_TIMEOUT = 1.0
 class TransportManager:
     """Owns BrowserFetcher pooling, proxy routing, and drain teardown."""
 
-    def __init__(self, config: PageFetchConfig) -> None:
+    def __init__(
+        self,
+        config: PageFetchConfig,
+        *,
+        solver_chain: SolverChain | None = None,
+        on_clearance_cookies: Callable[..., Any] | None = None,
+    ) -> None:
         self.config = config
+        self._solver_chain = solver_chain
+        self._on_clearance_cookies = on_clearance_cookies
         self.browser_semaphore = asyncio.Semaphore(config.concurrency)
         self._browser_fetchers: dict[str, BrowserFetcher] = {}
         self._browser_init_lock = asyncio.Lock()
@@ -181,6 +190,8 @@ class TransportManager:
             idle_ttl=self.config.idle_ttl,
             max_scroll_steps=self.config.max_scroll_steps,
             max_scroll_height=self.config.max_scroll_height,
+            solver_chain=self._solver_chain,
+            on_clearance_cookies=self._on_clearance_cookies,
         )
 
     async def get_browser_fetcher(
@@ -272,6 +283,7 @@ class TransportManager:
                 doc_result.screenshot_format = response.screenshot_format
             doc_result.actions_executed = response.actions_executed
             doc_result.xhr_responses = response.xhr_responses
+            doc_result.solver_info = response.solver_info
             if response.warnings:
                 doc_result.warnings.extend(response.warnings)
             return doc_result

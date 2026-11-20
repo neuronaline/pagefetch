@@ -26,11 +26,12 @@ from .config import (
     VALID_CLEANING_LEVELS,
     VALID_PROXIES,
     VALID_SESSION_ROTATION,
+    VALID_SOLVERS,
     VALID_STEALTH_LEVELS,
     PageFetchConfig,
 )
 from .cookies import CookiePool, CookieProfile, CookieRecord, load_cookies, parse_cookie_pool
-from .exceptions import PageFetchError
+from .exceptions import PageFetchError, SolverConfigurationError
 from .models import (
     ActionResult,
     CapturedXHR,
@@ -44,6 +45,7 @@ from .models import (
     PageAction,
     PageStructure,
     ScriptInfo,
+    SolverAttemptInfo,
     StructureNode,
     StylesheetInfo,
     VALID_ACTION_TYPES,
@@ -51,6 +53,7 @@ from .models import (
 from .fetching.actions import normalize_actions, parse_action
 from .processing import StructureLimits, extract_document, extract_structure
 from .proxy.providers import ProxyConfigurationError
+from .solver import ChallengeContext, SolverSolution
 
 # Attach a NullHandler so library consumers that do not configure logging
 # never see "No handler found" warnings.
@@ -70,11 +73,12 @@ except PackageNotFoundError:  # pragma: no cover - source-checkout fallback
     # Mirrors the version declared in ``pyproject.toml`` so that
     # ``pagefetch.__version__`` is usable before the distribution metadata
     # is installed (editable checkouts, sdists).
-    __version__ = "1.0.0"
+    __version__ = "1.0.1"
 
 __all__ = [
     "ActionResult",
     "CapturedXHR",
+    "ChallengeContext",
     "CookiePool",
     "CookieProfile",
     "CookieRecord",
@@ -93,6 +97,9 @@ __all__ = [
     "ProxyConfigurationError",
     "RuntimeBootstrapError",
     "ScriptInfo",
+    "SolverAttemptInfo",
+    "SolverConfigurationError",
+    "SolverSolution",
     "StructureLimits",
     "StructureNode",
     "StylesheetInfo",
@@ -101,6 +108,7 @@ __all__ = [
     "VALID_CLEANING_LEVELS",
     "VALID_PROXIES",
     "VALID_SESSION_ROTATION",
+    "VALID_SOLVERS",
     "VALID_STEALTH_LEVELS",
     "auto_bootstrap_browser",
     "ensure_runtime_requirements",

@@ -38,6 +38,12 @@ class ProxyConfigurationError(PageFetchError, ValueError):
     default_code = "proxy_configuration_error"
 
 
+class SolverConfigurationError(PageFetchError, ValueError):
+    """Raised when an explicit CAPTCHA/challenge solver configuration is invalid or missing keys."""
+
+    default_code = "solver_configuration_error"
+
+
 class RuntimeBootstrapError(PageFetchError, RuntimeError):
     """Raised when a required runtime dependency or browser binary is unavailable."""
 

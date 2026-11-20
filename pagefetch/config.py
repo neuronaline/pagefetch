@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +15,7 @@ from platformdirs import user_cache_path
 from .utils.durations import parse_duration
 
 VALID_PROXIES = frozenset({"none", "custom", "decodo", "byteful"})
+VALID_SOLVERS = frozenset({"auto", "none", "capsolver", "2captcha"})
 VALID_CLEANING_LEVELS = frozenset({"minimal", "standard", "maximum"})
 VALID_BLOCK_LEVELS = frozenset({"minimal", "balanced", "aggressive"})
 VALID_SESSION_ROTATION = frozenset({"sticky", "rotate"})
@@ -138,6 +139,36 @@ def merge_headers(*mappings: Mapping[str, str] | None) -> dict[str, str]:
     return merged
 
 
+def _normalize_solver_spec(value: Any) -> str | tuple[str, ...]:
+    """Validate and normalize ``solver`` into ``"auto"``, ``"none"``, provider name, or tuple."""
+    if isinstance(value, bool):
+        raise ValueError(f"solver must be one of {sorted(VALID_SOLVERS)} or a sequence of providers")
+    if isinstance(value, str):
+        tokens = [part.strip().lower() for part in value.split(",") if part.strip()]
+    elif isinstance(value, Sequence) and not isinstance(value, bytes | bytearray):
+        tokens = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("solver sequence items must be non-empty strings")
+            tokens.append(item.strip().lower())
+    else:
+        raise ValueError(f"solver must be one of {sorted(VALID_SOLVERS)} or a sequence of providers")
+
+    if not tokens:
+        raise ValueError("solver specification cannot be empty")
+    deduped = list(dict.fromkeys(tokens))
+    unknown = [tok for tok in deduped if tok not in VALID_SOLVERS]
+    if unknown:
+        raise ValueError(
+            f"unknown solver(s) {unknown!r}; expected values from {sorted(VALID_SOLVERS)}"
+        )
+    if len(deduped) > 1 and any(tok in {"auto", "none"} for tok in deduped):
+        raise ValueError("'auto' and 'none' cannot be combined with other solver names")
+    if len(deduped) == 1:
+        return deduped[0]
+    return tuple(deduped)
+
+
 @dataclass(slots=True, frozen=True)
 class PageFetchConfig:
     proxy: Literal["none", "custom", "decodo", "byteful"] = "none"
@@ -169,6 +200,10 @@ class PageFetchConfig:
     expand: bool = True
     cookie_file: Path | str | None = None
     cookie_cooldown: float | int | str = 120.0
+    solver: str | Sequence[str] = "auto"
+    solver_timeout: float | int | str = 120.0
+    max_solver_calls: int | None = None
+    custom_solver: Callable[[Any], Any] | None = None
     headers: dict[str, str] | Sequence[str] | None = field(default_factory=dict)
     cookies: Any = field(default_factory=dict)
     _cookie_profiles: tuple[Any, ...] = field(default=(), init=False, repr=False, compare=False)
@@ -354,6 +389,25 @@ class PageFetchConfig:
             "pre_check_byte_margin",
             float(self.pre_check_byte_margin),
         )
+        object.__setattr__(self, "solver", _normalize_solver_spec(self.solver))
+        object.__setattr__(
+            self,
+            "solver_timeout",
+            _coerce_duration_seconds(
+                self.solver_timeout,
+                name="solver_timeout",
+                allow_float=True,
+                positive_only=True,
+            ),
+        )
+        if self.max_solver_calls is not None and (
+            not isinstance(self.max_solver_calls, int)
+            or isinstance(self.max_solver_calls, bool)
+            or self.max_solver_calls <= 0
+        ):
+            raise ValueError("max_solver_calls must be a positive integer or None")
+        if self.custom_solver is not None and not callable(self.custom_solver):
+            raise ValueError("custom_solver must be callable or None")
 
     def build_cookie_pool(self) -> Any:
         """Construct a fresh :class:`~pagefetch.cookies.CookiePool` from pre-validated profiles."""
@@ -381,6 +435,8 @@ class PageFetchConfig:
         # YAML 1.1 parsers treat plain scalar ``off`` as boolean False.
         if flat.get("stealth_level") is False:
             flat["stealth_level"] = "off"
+        if flat.get("solver") is False:
+            flat["solver"] = "none"
 
         init_fields = {
             name

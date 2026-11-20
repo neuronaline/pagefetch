@@ -412,6 +412,36 @@ class PageStructure:
         )
 
 
+@dataclass(slots=True, frozen=True)
+class SolverAttemptInfo:
+    """Observability metadata for an in-page challenge solver attempt."""
+
+    provider: str
+    challenge_kind: str
+    solved: bool
+    duration_ms: float
+    fallback_from: str | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "provider": self.provider,
+            "challenge_kind": self.challenge_kind,
+            "solved": self.solved,
+            "duration_ms": self.duration_ms,
+        }
+        if self.fallback_from is not None:
+            payload["fallback_from"] = self.fallback_from
+        if self.error is not None:
+            payload["error"] = self.error
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SolverAttemptInfo:
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+
 @dataclass(slots=True)
 class FetchResult:
     url: str
@@ -441,6 +471,7 @@ class FetchResult:
     actions_executed: list[ActionResult] | None = None
     xhr_responses: list[CapturedXHR] | None = None
     sections: list[ExpandedSection] | None = None
+    solver_info: SolverAttemptInfo | None = None
 
     def __post_init__(self) -> None:
         self.metadata = {} if self.metadata is None else self.metadata
@@ -510,6 +541,8 @@ class FetchResult:
                 continue
             if field.name == "sections" and not value:
                 continue
+            if field.name == "solver_info" and value is None:
+                continue
             if isinstance(value, datetime):
                 output[field.name] = value.isoformat()
             elif field.name in {"links", "images"}:
@@ -524,6 +557,8 @@ class FetchResult:
                     for item in value
                 ]
             elif field.name == "error" and value is not None:
+                output[field.name] = value.to_dict() if hasattr(value, "to_dict") else asdict(value)
+            elif field.name == "solver_info" and value is not None:
                 output[field.name] = value.to_dict() if hasattr(value, "to_dict") else asdict(value)
             elif field.name == "structure" and value is not None:
                 output[field.name] = value.to_dict(compact=compact_structure)
@@ -567,6 +602,12 @@ class FetchResult:
         values["images"] = [ImageInfo(**item) for item in values.get("images", [])]
         error = values.get("error")
         values["error"] = FetchErrorInfo.from_dict(error) if isinstance(error, dict) else error
+        solver_info = values.get("solver_info")
+        values["solver_info"] = (
+            SolverAttemptInfo.from_dict(solver_info)
+            if isinstance(solver_info, dict)
+            else solver_info
+        )
         structure = values.get("structure")
         values["structure"] = PageStructure.from_dict(structure) if structure else None
         if values.get("actions_executed"):

@@ -28,6 +28,7 @@ from .processing.detector import ConfidenceReport, analyze_html, detect_challeng
 from .processing.pipeline import build_html_result
 from .proxy import ProxySettings
 from .proxy.providers import bump_domain_session
+from .solver import resolve_solver_chain
 from .utils.durations import parse_duration
 from .utils.urls import async_is_safe_host, normalize_url, registrable_host, validate_url
 
@@ -71,6 +72,7 @@ class PageFetch:
         raise_on_error: bool = False,
         headers: dict[str, str] | None = None,
         cookies: Any = None,
+        solver: str | Sequence[str] = "auto",
     ) -> None: ...
 
     def __init__(
@@ -86,6 +88,7 @@ class PageFetch:
         raise_on_error: bool = _UNSET,
         headers: dict[str, str] | None = _UNSET,
         cookies: Any = _UNSET,
+        solver: str | Sequence[str] = _UNSET,
     ) -> None:
         core_kwargs = {
             key: value
@@ -99,6 +102,7 @@ class PageFetch:
                 "raise_on_error": raise_on_error,
                 "headers": headers,
                 "cookies": cookies,
+                "solver": solver,
             }.items()
             if value is not _UNSET
         }
@@ -116,8 +120,13 @@ class PageFetch:
             self.config = PageFetchConfig(**core_kwargs)
 
         self._cookie_pool: CookiePool = self.config.build_cookie_pool()
+        self._solver_chain = resolve_solver_chain(self.config)
         self._policy = HostPolicy(request_pacing=self.config.request_pacing)
-        self._transports = TransportManager(self.config)
+        self._transports = TransportManager(
+            self.config,
+            solver_chain=self._solver_chain,
+            on_clearance_cookies=self._cookie_pool.upsert_clearance_cookies,
+        )
         self._cache = SQLiteCache(self.config.cache_path) if self.config.cache_enabled else None
         self._started = False
         self._startup_warnings: list[str] = []
@@ -246,6 +255,7 @@ class PageFetch:
         status_code: int | None = None,
         html: str = "",
         headers: Any = None,
+        suggest_solver: bool = False,
     ) -> FetchErrorInfo:
         domain = registrable_host(url) or (urlsplit(url).hostname or "").lower() or None
         provider = detect_challenge_provider(html, headers, status_code=status_code)
@@ -256,6 +266,10 @@ class PageFetch:
                 f"Access to {target_label} was gated ({provider or code}); "
                 "supply valid profile/session cookies via cookies=... or cookie_file=..."
             )
+            if code == "captcha_detected" and suggest_solver:
+                hint += (
+                    ", or set CAPSOLVER_API_KEY / TWOCAPTCHA_API_KEY for automatic solving"
+                )
         return FetchErrorInfo(
             code=code,
             message=message,
@@ -308,6 +322,7 @@ class PageFetch:
                 expand=effective_expand,
                 headers=norm_headers,
                 cookie_session=cookie_session,
+                persist_clearance=(per_call_pool is None or per_call_pool.is_empty),
             )
 
         return await self._run_operation(
@@ -487,6 +502,7 @@ class PageFetch:
                 expand=effective_expand,
                 headers=norm_headers,
                 cookie_session=cookie_session,
+                persist_clearance=(per_call_pool is None or per_call_pool.is_empty),
                 structure=structure,
                 compact_structure=compact_structure,
                 screenshot=screenshot,
@@ -664,6 +680,7 @@ class PageFetch:
         expand: bool = True,
         headers: dict[str, str] | None = None,
         cookie_session: CookieSession | None = None,
+        persist_clearance: bool = True,
         structure: bool = False,
         compact_structure: bool = False,
         screenshot: str = "none",
@@ -692,6 +709,7 @@ class PageFetch:
                 headers=merged_headers if merged_headers else None,
                 cookie_profile=active_session.current,
                 cookie_rotator=active_session.rotate,
+                persist_clearance=persist_clearance,
                 expand=expand,
                 screenshot=screenshot,
                 screenshot_format=screenshot_format,
@@ -715,6 +733,7 @@ class PageFetch:
                     headers=merged_headers if merged_headers else None,
                     cookie_profile=active_session.current,
                     cookie_rotator=active_session.rotate,
+                    persist_clearance=persist_clearance,
                     expand=expand,
                     screenshot=screenshot,
                     screenshot_format=screenshot_format,
@@ -765,6 +784,7 @@ class PageFetch:
         result.screenshot_format = response.screenshot_format
         result.actions_executed = response.actions_executed
         result.xhr_responses = response.xhr_responses
+        result.solver_info = response.solver_info
         result.warnings.extend(response.warnings)
         if direct_browser_fallback_warning and direct_browser_fallback_warning not in result.warnings:
             result.warnings.append(direct_browser_fallback_warning)
@@ -781,6 +801,7 @@ class PageFetch:
             )
             result.content_confidence = report.score
 
+        suggest_solver = not self._solver_chain.is_active and self.config.solver != "none"
         if report.challenge:
             active_session.finalize(success=False, blocked=True)
             result.success = False
@@ -792,6 +813,7 @@ class PageFetch:
                 status_code=effective_status,
                 html=response.html,
                 headers=response.headers,
+                suggest_solver=suggest_solver,
             )
         elif effective_status is not None and (
             effective_status >= 400 or effective_status in {202, 203}
@@ -827,6 +849,7 @@ class PageFetch:
                         status_code=effective_status,
                         html=response.html,
                         headers=response.headers,
+                        suggest_solver=suggest_solver,
                     )
                     if is_block
                     else FetchErrorInfo(

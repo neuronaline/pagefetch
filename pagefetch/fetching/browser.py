@@ -10,7 +10,7 @@ import os
 import random
 import sys
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,8 +22,8 @@ from bs4 import BeautifulSoup
 from ..config import VALID_SCREENSHOT_FORMATS, VALID_SCREENSHOT_MODES, merge_headers
 from ..cookies import CookieProfile
 from ..exceptions import TransportFailure
-from ..models import ActionResult, CapturedXHR, FetchErrorInfo, PageAction
-from ..processing.challenges import has_waf_challenge_header
+from ..models import ActionResult, CapturedXHR, FetchErrorInfo, PageAction, SolverAttemptInfo
+from ..processing.challenges import WAF_CHALLENGE_HEADERS, has_waf_challenge_header
 from ..processing.detector import ConfidenceReport, analyze_html
 from ..processing.pipeline import (
     detect_document_kind,
@@ -33,6 +33,13 @@ from ..processing.pipeline import (
 )
 from ..processing.sections import prepare_expanded_dom
 from ..proxy.providers import ProxySettings
+from ..solver.models import SolverError
+from ..solver.page_bridge import (
+    PASSIVE_CHALLENGE_SPY_JS,
+    extract_challenge_context,
+    inject_solution_and_verify,
+)
+from ..solver.providers import SolverChain
 from ..utils.urls import registrable_host
 from .expander import (
     expand_disclosures_only,
@@ -62,6 +69,7 @@ class BrowserResponse:
     content_type: str | None = None
     raw_content: bytes | None = None
     suggested_filename: str | None = None
+    solver_info: SolverAttemptInfo | None = None
 
 
 _CREDENTIAL_HEADERS: frozenset[str] = frozenset(
@@ -176,6 +184,8 @@ class BrowserFetcher:
         idle_ttl: float | None = 180.0,
         max_scroll_steps: int = 25,
         max_scroll_height: int = 150_000,
+        solver_chain: SolverChain | None = None,
+        on_clearance_cookies: Callable[..., Any] | None = None,
     ) -> None:
         self.semaphore = semaphore
         self.timeout = timeout
@@ -192,6 +202,8 @@ class BrowserFetcher:
         self.idle_ttl = float(idle_ttl) if idle_ttl is not None and idle_ttl > 0 else None
         self.max_scroll_steps = max_scroll_steps
         self.max_scroll_height = max_scroll_height
+        self.solver_chain = solver_chain
+        self.on_clearance_cookies = on_clearance_cookies
         self._request_count = 0
         self._manager: Any = None
         self._browser: Any = None
@@ -283,6 +295,11 @@ class BrowserFetcher:
         if self.block_images:
             options["block_images"] = True
             options["i_know_what_im_doing"] = True
+        if self.solver_chain is not None and self.solver_chain.is_active:
+            # Camoufox isolates Playwright scripts into a sandbox world by default;
+            # enable opt-in "mw:" main-world evaluation so the challenge spy and
+            # callback injector can observe/invoke page-world widget APIs.
+            options["main_world_eval"] = True
         if host_os is not None:
             options["os"] = host_os
         browser_env = dict(os.environ)
@@ -406,6 +423,7 @@ class BrowserFetcher:
         headers: dict[str, str] | None = None,
         cookie_profile: CookieProfile | None = None,
         cookie_rotator: Any = None,
+        persist_clearance: bool = True,
         expand: bool = False,
         screenshot: str = "none",
         screenshot_format: str = "png",
@@ -421,6 +439,21 @@ class BrowserFetcher:
 
         total_deadline = time.monotonic() + self.timeout
         active_cookie_profile = cookie_profile
+
+        def _cookies_exhausted(profile: CookieProfile | None) -> bool:
+            if profile is None or profile.ephemeral_clearance or cookie_rotator is None:
+                return True
+            owner = getattr(cookie_rotator, "__self__", None)
+            if owner is not None and hasattr(owner, "has_alternatives"):
+                return not bool(owner.has_alternatives)
+            return False
+
+        cookie_exhausted = _cookies_exhausted(active_cookie_profile)
+        solver_attempted = False
+
+        def _mark_solver_attempted() -> None:
+            nonlocal solver_attempted
+            solver_attempted = True
 
         async with self._active_lock:
             self._cancel_idle_task()
@@ -450,6 +483,21 @@ class BrowserFetcher:
                             )
                         else:
                             attempt_timeout = remaining
+                        can_rotate_proxy = bool(
+                            callable(proxy_resolver)
+                            and attempt_proxy
+                            and attempt_proxy.provider in {"decodo", "byteful"}
+                            and attempt_proxy.url
+                        )
+                        allow_solver = bool(
+                            self.solver_chain is not None
+                            and self.solver_chain.is_active
+                            and not solver_attempted
+                            and (
+                                attempt == self.retries
+                                or (not can_rotate_proxy and cookie_exhausted)
+                            )
+                        )
                         result = await self._fetch_page_once(
                             url,
                             proxy=attempt_proxy,
@@ -462,6 +510,9 @@ class BrowserFetcher:
                             screenshot=screenshot,
                             screenshot_format=screenshot_format,
                             screenshot_max_bytes=screenshot_max_bytes,
+                            allow_solver=allow_solver,
+                            persist_clearance=persist_clearance,
+                            on_solver_invoked=_mark_solver_attempted,
                         )
                     if result.raw_content is not None:
                         return result
@@ -503,9 +554,21 @@ class BrowserFetcher:
                         or transient_status
                         or (report.score < very_low_threshold and not has_substantive_content)
                     )
-                    if needs_retry and attempt < self.retries:
+                    can_retry_after_solve = not (
+                        result.solver_info is not None
+                        and not result.solver_info.solved
+                        and not can_rotate_proxy
+                    )
+                    if needs_retry and attempt < self.retries and can_retry_after_solve:
+                        # A decoupled solver call may legitimately exceed total_deadline;
+                        # never discard a post-solve result by raising browser_timeout.
+                        if solver_attempted and time.monotonic() >= total_deadline:
+                            return result
                         if cookie_rotator is not None and (is_site_block or report.challenge):
+                            prev_id = active_cookie_profile.id if active_cookie_profile is not None else None
                             rotated = cookie_rotator(attempt + 1)
+                            if rotated is None or rotated.id == prev_id or _cookies_exhausted(rotated):
+                                cookie_exhausted = True
                             if rotated is not None:
                                 active_cookie_profile = rotated
                         should_rotate_proxy = (
@@ -518,6 +581,8 @@ class BrowserFetcher:
                             if new_proxy is not None:
                                 proxy = new_proxy
                         if not await self._backoff_before_deadline(attempt, total_deadline):
+                            if solver_attempted:
+                                return result
                             raise self._timeout_failure()
                         continue
 
@@ -582,6 +647,7 @@ class BrowserFetcher:
         cookie_profile: CookieProfile | None,
         capture_xhr: bool | str | Sequence[str],
         screenshot: bool,
+        setup_timeout: float | None = None,
     ) -> AsyncIterator[tuple[Any, PageNetworkTracker, list[Any], asyncio.Event, bool]]:
         """Create and deterministically tear down an isolated context + tracked page."""
         has_proxy = bool(effective_proxy and effective_proxy.url)
@@ -619,36 +685,39 @@ class BrowserFetcher:
             max_content_size=self.max_content_size,
         )
         try:
-            context = await self._browser.new_context(**context_kwargs)
-            if cookie_profile is not None:
-                cookie_list = cookie_profile.to_playwright_cookies(url)
-                if cookie_list:
-                    try:
-                        await context.add_cookies(cookie_list)
-                    except Exception:
-                        target_host = urlsplit(url).hostname or "localhost"
-                        fallback_list = [
-                            {"name": c["name"], "value": c["value"], "domain": target_host, "path": "/"}
-                            for c in cookie_list
-                        ]
+            async with asyncio.timeout(setup_timeout):
+                context = await self._browser.new_context(**context_kwargs)
+                if self.solver_chain is not None and self.solver_chain.is_active:
+                    await context.add_init_script(f"mw:{PASSIVE_CHALLENGE_SPY_JS.lstrip()}")
+                if cookie_profile is not None:
+                    cookie_list = cookie_profile.to_playwright_cookies(url)
+                    if cookie_list:
                         try:
-                            await context.add_cookies(fallback_list)
-                        except Exception as exc:
-                            logger.debug("Failed to set cookies on browser context: %s", exc)
+                            await context.add_cookies(cookie_list)
+                        except Exception:
+                            target_host = urlsplit(url).hostname or "localhost"
+                            fallback_list = [
+                                {"name": c["name"], "value": c["value"], "domain": target_host, "path": "/"}
+                                for c in cookie_list
+                            ]
+                            try:
+                                await context.add_cookies(fallback_list)
+                            except Exception as exc:
+                                logger.debug("Failed to set cookies on browser context: %s", exc)
 
-            page = await context.new_page()
+                page = await context.new_page()
 
-            def _on_download(dl: Any) -> None:
-                downloads.append(dl)
-                download_event.set()
+                def _on_download(dl: Any) -> None:
+                    downloads.append(dl)
+                    download_event.set()
 
-            page.on("download", _on_download)
-            if context_headers:
-                try:
-                    await page.set_extra_http_headers(context_headers)
-                except Exception:
-                    pass
-            await tracker.attach(page)
+                page.on("download", _on_download)
+                if context_headers:
+                    try:
+                        await page.set_extra_http_headers(context_headers)
+                    except Exception:
+                        pass
+                await tracker.attach(page)
             has_auth_proxy = bool(browser_proxy and browser_proxy.get("username"))
             yield page, tracker, downloads, download_event, has_auth_proxy
         finally:
@@ -707,17 +776,33 @@ class BrowserFetcher:
         self,
         page: Any,
         tracker: PageNetworkTracker,
+        *,
+        page_deadline: float | None = None,
+        allow_solver: bool = False,
     ) -> tuple[bool, bool]:
         """Wait for initial DOM stability and passive challenge resolution."""
+        init_stab = min(2.5, self.timeout / 4)
+        if page_deadline is not None:
+            init_stab = min(init_stab, max(0.5, page_deadline - time.monotonic() - 3.0))
         await wait_for_stability(
             page,
-            timeout=min(2.5, self.timeout / 4),
+            timeout=init_stab,
             network_activity=tracker.activity,
         )
 
         probe = await in_page_metrics(page)
         if probe["challenge"]:
             challenge_timeout = min(15.0, self.timeout / 2)
+            if allow_solver:
+                # Allow passive JS/click clearance (~5s) before handing off to active solver.
+                challenge_timeout = min(challenge_timeout, 5.0)
+            if page_deadline is not None:
+                # Preserve headroom so the outer navigation timeout does not fire
+                # before returning an unresolved challenge to the solver stage.
+                challenge_timeout = min(
+                    challenge_timeout,
+                    max(1.0, page_deadline - time.monotonic() - 2.5),
+                )
             challenge_started = time.monotonic()
             challenge_deadline = challenge_started + challenge_timeout
             clicked_interstitial = False
@@ -735,9 +820,12 @@ class BrowserFetcher:
                         break
                 else:
                     empty_non_challenge_polls = 0
+            post_stab = min(3.0, self.timeout / 4)
+            if page_deadline is not None:
+                post_stab = min(post_stab, max(0.5, page_deadline - time.monotonic() - 1.0))
             await wait_for_stability(
                 page,
-                timeout=min(3.0, self.timeout / 4),
+                timeout=post_stab,
                 stable_rounds=2,
                 network_activity=tracker.activity,
             )
@@ -796,6 +884,7 @@ class BrowserFetcher:
         *,
         has_auth_proxy: bool,
         page_deadline: float,
+        allow_solver: bool = False,
     ) -> tuple[Any, bool, bool, bool]:
         rem_ms = max(5000.0, (page_deadline - time.monotonic()) * 1000)
         goto_timeout_ms = int(min(self.timeout * 1000, rem_ms))
@@ -862,7 +951,12 @@ class BrowserFetcher:
             if is_explicit_non_html_mime(ct_raw):
                 return response, False, False, False
 
-        unresolved_challenge, weak_main = await self._wait_initial_readiness(page, tracker)
+        unresolved_challenge, weak_main = await self._wait_initial_readiness(
+            page,
+            tracker,
+            page_deadline=page_deadline,
+            allow_solver=allow_solver,
+        )
         return response, unresolved_challenge, weak_main, False
 
     async def _capture_screenshot(
@@ -1248,6 +1342,128 @@ class BrowserFetcher:
             )
         )
 
+    @staticmethod
+    def _doc_status_and_headers(
+        tracker: PageNetworkTracker,
+        response: Any,
+    ) -> tuple[int | None, dict[str, str] | None]:
+        status = (
+            tracker.last_document_status
+            if tracker.last_document_status is not None
+            else (response.status if response else None)
+        )
+        headers = (
+            tracker.last_document_headers
+            if tracker.last_document_headers is not None
+            else (
+                dict(response.headers)
+                if response and isinstance(getattr(response, "headers", None), dict)
+                else None
+            )
+        )
+        return status, headers
+
+    async def _solve_challenge_in_page(
+        self,
+        page: Any,
+        tracker: PageNetworkTracker,
+        response: Any,
+        *,
+        effective_proxy: ProxySettings | None,
+        warnings: list[str],
+        pre_html: str | None = None,
+        persist_clearance: bool = True,
+    ) -> tuple[bool, SolverAttemptInfo | None]:
+        """Extract challenge metadata, solve via SolverChain, and verify clearance."""
+        if self.solver_chain is None or not self.solver_chain.is_active:
+            return True, None
+
+        t0 = time.perf_counter()
+        html = pre_html or ""
+        if not html:
+            try:
+                html = await page.content()
+            except Exception:
+                pass
+        doc_status, doc_headers = self._doc_status_and_headers(tracker, response)
+        proxy_url = effective_proxy.url if effective_proxy else None
+        challenge = await extract_challenge_context(
+            page,
+            html,
+            doc_headers,
+            status_code=doc_status,
+            proxy_url=proxy_url,
+            allow_unknown=(self.solver_chain.custom_solver is not None),
+        )
+        if challenge is None:
+            return True, None
+
+        verify_timeout = min(20.0, max(10.0, self.solver_chain.timeout))
+        try:
+            async with asyncio.timeout(self.solver_chain.timeout + verify_timeout + 5.0):
+                solution, fallback_from = await self.solver_chain.solve(challenge)
+                cleared = await inject_solution_and_verify(
+                    page,
+                    page.context,
+                    challenge,
+                    solution,
+                    tracker,
+                    timeout=verify_timeout,
+                )
+        except TimeoutError:
+            elapsed = round((time.perf_counter() - t0) * 1000, 2)
+            warnings.append("Challenge solver timed out.")
+            return True, SolverAttemptInfo(
+                provider="timeout",
+                challenge_kind=challenge.kind,
+                solved=False,
+                duration_ms=elapsed,
+                error="solver timed out",
+            )
+        except SolverError as exc:
+            elapsed = round((time.perf_counter() - t0) * 1000, 2)
+            warnings.append(f"Challenge solver failed: {exc}")
+            return True, SolverAttemptInfo(
+                provider=exc.provider or "none",
+                challenge_kind=challenge.kind,
+                solved=False,
+                duration_ms=elapsed,
+                fallback_from=exc.fallback_from,
+                error=str(exc),
+            )
+
+        elapsed = round((time.perf_counter() - t0) * 1000, 2)
+        if not cleared:
+            warnings.append(
+                f"Challenge solver ({solution.provider}) returned a solution, "
+                "but verification did not clear the gate."
+            )
+            return True, SolverAttemptInfo(
+                provider=solution.provider,
+                challenge_kind=challenge.kind,
+                solved=False,
+                duration_ms=elapsed,
+                fallback_from=fallback_from,
+                error="challenge remained active after solution injection",
+            )
+
+        if self.on_clearance_cookies is not None and persist_clearance:
+            try:
+                cookies = await page.context.cookies()
+                if cookies:
+                    target_url = page.url or challenge.url
+                    self.on_clearance_cookies(target_url, cookies)
+            except Exception as exc:
+                logger.debug("Failed to capture clearance cookies: %s", exc)
+
+        return False, SolverAttemptInfo(
+            provider=solution.provider,
+            challenge_kind=challenge.kind,
+            solved=True,
+            duration_ms=elapsed,
+            fallback_from=fallback_from,
+        )
+
     async def _fetch_page_once(
         self,
         url: str,
@@ -1262,6 +1478,9 @@ class BrowserFetcher:
         screenshot: str = "none",
         screenshot_format: str = "png",
         screenshot_max_bytes: int = 50 * 1024 * 1024,
+        allow_solver: bool = False,
+        persist_clearance: bool = True,
+        on_solver_invoked: Callable[[], None] | None = None,
     ) -> BrowserResponse:
         """Open an isolated context, navigate, interact/expand, and capture rendered HTML."""
         warnings: list[str] = []
@@ -1269,16 +1488,18 @@ class BrowserFetcher:
         page_deadline = time.monotonic() + page_timeout
         tracker_ref: PageNetworkTracker | None = None
         try:
-            async with asyncio.timeout(page_timeout):
-                async with self._open_isolated_page(
-                    url,
-                    effective_proxy=effective_proxy,
-                    headers=headers,
-                    cookie_profile=cookie_profile,
-                    capture_xhr=capture_xhr,
-                    screenshot=(screenshot != "none"),
-                ) as (page, tracker, downloads, download_event, has_auth_proxy):
-                    tracker_ref = tracker
+            async with self._open_isolated_page(
+                url,
+                effective_proxy=effective_proxy,
+                headers=headers,
+                cookie_profile=cookie_profile,
+                capture_xhr=capture_xhr,
+                screenshot=(screenshot != "none"),
+                setup_timeout=max(5.0, page_deadline - time.monotonic()),
+            ) as (page, tracker, downloads, download_event, has_auth_proxy):
+                tracker_ref = tracker
+                pre_challenge_html: str | None = None
+                async with asyncio.timeout(max(1.0, page_deadline - time.monotonic())):
                     response, unresolved_challenge, weak_main, download_started = (
                         await self._navigate_and_await_readiness(
                             page,
@@ -1286,6 +1507,7 @@ class BrowserFetcher:
                             url,
                             has_auth_proxy=has_auth_proxy,
                             page_deadline=page_deadline,
+                            allow_solver=allow_solver,
                         )
                     )
                     blocked_url = await tracker.check_ssrf(getattr(page, "url", None))
@@ -1307,6 +1529,40 @@ class BrowserFetcher:
                     )
                     if non_html_resp is not None:
                         return non_html_resp
+
+                    if not unresolved_challenge and allow_solver:
+                        pre_probe = await in_page_metrics(page)
+                        if pre_probe["text"] < 600:
+                            pre_challenge_html = await page.content()
+                            pre_report = analyze_html(pre_challenge_html)
+                            pre_status, pre_headers = self._doc_status_and_headers(tracker, response)
+                            if pre_report.challenge or (
+                                pre_report.score < self.confidence_threshold
+                                and has_waf_challenge_header(pre_headers, status_code=pre_status)
+                            ):
+                                unresolved_challenge = True
+
+                solver_info: SolverAttemptInfo | None = None
+                pre_solve_headers_ref = tracker.last_document_headers
+                if unresolved_challenge and allow_solver and self.solver_chain is not None:
+                    unresolved_challenge, solver_info = await self._solve_challenge_in_page(
+                        page,
+                        tracker,
+                        response,
+                        effective_proxy=effective_proxy,
+                        warnings=warnings,
+                        pre_html=pre_challenge_html,
+                        persist_clearance=persist_clearance,
+                    )
+                    if solver_info is not None and on_solver_invoked is not None:
+                        on_solver_invoked()
+                    post_budget = min(self.timeout, 30.0) if not unresolved_challenge else min(self.timeout, 15.0)
+                    if not unresolved_challenge:
+                        weak_main = False
+                    page_deadline = time.monotonic() + post_budget
+
+                interaction_timeout = max(5.0, page_deadline - time.monotonic())
+                async with asyncio.timeout(interaction_timeout):
                     (
                         html,
                         response_soup,
@@ -1347,6 +1603,7 @@ class BrowserFetcher:
                         )
                         if dl_resp is not None:
                             dl_resp.actions_executed = actions_executed
+                            dl_resp.solver_info = solver_info
                             if screenshot_bytes is not None:
                                 dl_resp.screenshot = screenshot_bytes
                                 dl_resp.screenshot_format = screenshot_ext
@@ -1356,20 +1613,24 @@ class BrowserFetcher:
                             FetchErrorInfo("content_too_large", "rendered content exceeds maximum size", True)
                         )
                     xhr_responses = await tracker.finalize_xhr()
-                    final_status = (
-                        tracker.last_document_status
-                        if tracker.last_document_status is not None
-                        else (response.status if response else None)
-                    )
-                    final_headers = (
-                        tracker.last_document_headers
-                        if tracker.last_document_headers is not None
-                        else (
-                            dict(response.headers)
-                            if response and isinstance(getattr(response, "headers", None), dict)
-                            else None
-                        )
-                    )
+                    final_status, final_headers = self._doc_status_and_headers(tracker, response)
+                    # When a challenge clears in-place via AJAX without a document reload,
+                    # clear stale pre-solve challenge status/WAF headers so downstream checks
+                    # do not misclassify the unlocked DOM as still blocked.
+                    if (
+                        solver_info is not None
+                        and solver_info.solved
+                        and not unresolved_challenge
+                        and tracker.last_document_headers is pre_solve_headers_ref
+                    ):
+                        if final_status in {202, 203, 403, 429, 503}:
+                            final_status = 200
+                        if final_headers:
+                            final_headers = {
+                                k: v
+                                for k, v in final_headers.items()
+                                if str(k).lower() not in WAF_CHALLENGE_HEADERS
+                            }
                     return BrowserResponse(
                         url=page.url,
                         status_code=final_status,
@@ -1382,6 +1643,7 @@ class BrowserFetcher:
                         actions_executed=actions_executed,
                         xhr_responses=xhr_responses,
                         headers=final_headers,
+                        solver_info=solver_info,
                     )
         except TransportFailure:
             raise
