@@ -12,7 +12,7 @@ from urllib.parse import urldefrag
 
 from ..processing.challenges import EXPANDER_CHALLENGE_GUARD_SELECTOR
 from ..processing.sections import RawExpandedSection, fingerprint_text
-from .readiness import wait_for_stability
+from .readiness import JS_UNLOCK_SCROLL_FN, await_network_drain, wait_for_stability
 
 logger = logging.getLogger("pagefetch.fetching.expander")
 
@@ -28,13 +28,7 @@ async def _wait_after_interaction(
     budget = min(max_wait, max(0.2, deadline - time.monotonic()))
     wait_end = time.monotonic() + budget
     await asyncio.sleep(min(0.06, max(0.01, wait_end - time.monotonic())))
-    if network_activity is not None:
-        net_cap = min(wait_end, time.monotonic() + 1.2)
-        while time.monotonic() < net_cap:
-            active, _ = network_activity()
-            if active <= 0:
-                break
-            await asyncio.sleep(0.06)
+    await await_network_drain(network_activity, max_wait=1.2, deadline=wait_end)
     rem = max(0.15, wait_end - time.monotonic())
     await wait_for_stability(
         page,
@@ -107,15 +101,10 @@ _JS_NEUTRALIZE_OVERLAYS = f"""() => {{
         }}
     }}
 
-    let unlocked = false;
+    {JS_UNLOCK_SCROLL_FN}
+    let unlocked = unlockScrollRoots([body, docEl]);
     for (const root of [body, docEl]) {{
-        const st = window.getComputedStyle(root);
-        if (st.overflow === 'hidden' || st.overflowY === 'hidden' || root.style.overflow === 'hidden') {{
-            root.style.setProperty('overflow', 'visible', 'important');
-            root.style.setProperty('overflow-y', 'auto', 'important');
-            unlocked = true;
-        }}
-        if (st.position === 'fixed') {{
+        if (window.getComputedStyle(root).position === 'fixed') {{
             root.style.setProperty('position', 'static', 'important');
             unlocked = true;
         }}
@@ -147,6 +136,14 @@ _IN_DOM_HREF_JS = r"""const isInDomHref = (href) => {
         return !lowered.includes('location') && !lowered.includes('open(');
     }
     return false;
+};"""
+
+_JS_IS_VISIBLE_HELPER = r"""const isVisible = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4;
 };"""
 
 _JS_PREPARE_AND_TAG_DISCLOSURES = f"""(scopeSelector) => {{
@@ -190,12 +187,7 @@ _JS_PREPARE_AND_TAG_DISCLOSURES = f"""(scopeSelector) => {{
         }}
     }}
 
-    const isVisible = (el) => {{
-        const st = window.getComputedStyle(el);
-        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 4 && r.height > 4;
-    }};
+    {_JS_IS_VISIBLE_HELPER}
 
     let seq = Number(document.documentElement.getAttribute('data-pf-exp-seq') || '0');
     const candidates = [];
@@ -252,6 +244,64 @@ _JS_PREPARE_AND_TAG_DISCLOSURES = f"""(scopeSelector) => {{
 }}"""
 
 
+class ExpansionNavigatedAway(Exception):
+    """A click moved the page to another URL and the page could not be restored."""
+
+    def __init__(
+        self,
+        landed_url: str,
+        *,
+        baseline_html: str | None = None,
+        sections: list[RawExpandedSection] | None = None,
+    ) -> None:
+        super().__init__(landed_url)
+        self.landed_url = landed_url
+        self.baseline_html = baseline_html
+        self.sections = sections
+
+
+_JS_EXP_MARKER = "() => document.documentElement.hasAttribute('data-pf-exp-seq')"
+
+
+async def _restore_after_navigation(
+    page: Any,
+    origin_url: str,
+    marker_js: str,
+    marker_arg: Any = None,
+    *,
+    deadline: float,
+    network_activity: Callable[[], tuple[int, float]] | None = None,
+) -> bool:
+    """Go back after a click left ``origin_url``; True when our annotated DOM is back.
+
+    Covers SPA ``pushState`` routers (popstate re-renders the view) and full navigations.
+    ``marker_js`` must confirm the DOM is the one we annotated: a full reload comes back
+    as a fresh, possibly half-rendered document, and the caller then falls back to its snapshot.
+    """
+    try:
+        await page.go_back(
+            wait_until="commit",
+            timeout=max(1500.0, min(3000.0, (deadline - time.monotonic()) * 1000)),
+        )
+        await _wait_after_interaction(
+            page,
+            deadline=deadline,
+            network_activity=network_activity,
+            max_wait=1.5,
+        )
+        if urldefrag(page.url or "")[0] != origin_url:
+            return False
+        marker_present = (
+            await page.evaluate(marker_js)
+            if marker_arg is None
+            else await page.evaluate(marker_js, marker_arg)
+        )
+        return bool(marker_present)
+    except Exception as exc:
+        logger.debug("Restoring %s after navigation failed: %s", origin_url, exc)
+        return False
+
+
 async def _expand_disclosures_in_scope(
     page: Any,
     *,
@@ -264,6 +314,7 @@ async def _expand_disclosures_in_scope(
     """Expand ``<details>``, accordions, and in-DOM 'Read more / Show more' triggers."""
     clicks_done = 0
     clicked_counts: dict[str, int] = {}
+    blocked_signatures: set[str] = set()
     initial_doc_url = urldefrag(page.url or "")[0]
 
     for _round in range(max_repeats_per_button + 1):
@@ -280,12 +331,15 @@ async def _expand_disclosures_in_scope(
             break
 
         clicked_in_round = 0
-        navigated_away = False
         for cand in candidates:
             if time.monotonic() >= deadline or clicks_done >= max_clicks:
                 break
             exp_id = str(cand.get("id") or "")
             if not exp_id:
+                continue
+            # SPA re-renders drop data-pf-exp-id, so a navigating control is recognized by its text.
+            signature = f"{cand.get('kind')}|{cand.get('text')}"
+            if signature in blocked_signatures:
                 continue
             prev_clicks = clicked_counts.get(exp_id, 0)
             if prev_clicks >= (max_repeats_per_button if cand.get("repeatable") else 1):
@@ -324,15 +378,26 @@ async def _expand_disclosures_in_scope(
                     network_activity=network_activity,
                     max_wait=1.2,
                 )
-                if urldefrag(page.url or initial_doc_url)[0] != initial_doc_url:
-                    # Distinguish full document reloads from SPA history.pushState/replaceState.
-                    still_mounted = await page.evaluate(
-                        "() => document.documentElement.hasAttribute('data-pf-exp-seq')"
+                landed_url = page.url or initial_doc_url
+                if urldefrag(landed_url)[0] != initial_doc_url:
+                    # Any path/query change is navigation, SPA pushState included: revert it
+                    # so the expander never returns another page's content.
+                    if not await _restore_after_navigation(
+                        page,
+                        initial_doc_url,
+                        _JS_EXP_MARKER,
+                        deadline=deadline,
+                        network_activity=network_activity,
+                    ):
+                        raise ExpansionNavigatedAway(landed_url)
+                    logger.debug(
+                        "Reverted disclosure click %r: %s -> %s", cand.get("text"), landed_url, initial_doc_url
                     )
-                    if not still_mounted:
-                        navigated_away = True
+                    clicks_done -= 1
+                    blocked_signatures.add(signature)
+                    if _round < max_repeats_per_button:
                         break
-                    initial_doc_url = urldefrag(page.url or initial_doc_url)[0]
+                    continue
 
                 if cand.get("repeatable") and prev_clicks >= 1:
                     new_len = int(
@@ -340,11 +405,13 @@ async def _expand_disclosures_in_scope(
                     )
                     if new_len <= prev_len + 15:
                         clicked_counts[exp_id] = max_repeats_per_button
+            except ExpansionNavigatedAway:
+                raise
             except Exception as exc:
                 logger.debug("Disclosure click on exp_id=%s skipped: %s", exp_id, exc)
                 clicked_counts[exp_id] = max_repeats_per_button
 
-        if navigated_away or clicked_in_round == 0:
+        if clicked_in_round == 0:
             break
 
     return clicks_done
@@ -384,13 +451,7 @@ const findActivePanel = (groupId, controlsId) => {
 _JS_DISCOVER_TAB_GROUPS = f"""() => {{
     {_IN_DOM_HREF_JS}
     {_JS_RESOLVE_PANEL_HELPER}
-    const isVisible = (el) => {{
-        if (!el) return false;
-        const st = window.getComputedStyle(el);
-        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 4 && r.height > 4;
-    }};
+    {_JS_IS_VISIBLE_HELPER}
 
     const isActiveTab = (tab) => {{
         if (tab.getAttribute('aria-selected') === 'true') return true;
@@ -575,10 +636,10 @@ async def iterate_dynamic_tabs(
 
     baseline_html = await page.content()
     initial_doc_url = urldefrag(page.url or "")[0]
-    reloaded = False
+    navigated_away_url: str | None = None
 
     for grp in groups:
-        if reloaded or time.monotonic() >= deadline or not isinstance(grp, dict):
+        if navigated_away_url is not None or time.monotonic() >= deadline or not isinstance(grp, dict):
             break
         group_id = str(grp.get("groupId") or "")
         tabs = grp.get("tabs") or []
@@ -612,17 +673,22 @@ async def iterate_dynamic_tabs(
                     network_activity=network_activity,
                     max_wait=1.8,
                 )
-                if urldefrag(page.url or initial_doc_url)[0] != initial_doc_url:
-                    # Only abort if the page actually reloaded away from our annotated DOM;
-                    # SPAs updating query/path via history.replaceState keep markers intact.
-                    still_mounted = await page.evaluate(
+                landed_url = page.url or initial_doc_url
+                if urldefrag(landed_url)[0] != initial_doc_url:
+                    # Revert the tab's navigation; if that fails, stop and hand back
+                    # the pre-navigation baseline + captured tabs via ExpansionNavigatedAway.
+                    if not await _restore_after_navigation(
+                        page,
+                        initial_doc_url,
                         "(gid) => !!document.querySelector(`[data-pf-tablist-id=\"${gid}\"]`)",
                         group_id,
-                    )
-                    if not still_mounted:
-                        reloaded = True
+                        deadline=deadline,
+                        network_activity=network_activity,
+                    ):
+                        navigated_away_url = landed_url
                         break
-                    initial_doc_url = urldefrag(page.url or initial_doc_url)[0]
+                    logger.debug("Reverted tab click %r: %s -> %s", tab.get("title"), landed_url, initial_doc_url)
+                    continue
 
                 controls_id = tab.get("controls")
                 snap = await page.evaluate(
@@ -657,6 +723,9 @@ async def iterate_dynamic_tabs(
                                 controls_id=str(controls_id) if controls_id else None,
                             )
                         )
+            except ExpansionNavigatedAway as exc:
+                navigated_away_url = exc.landed_url
+                break
             except Exception as exc:
                 logger.debug("Dynamic tab %s click skipped: %s", tab_id, exc)
 
@@ -666,4 +735,10 @@ async def iterate_dynamic_tabs(
     meaningful_sections = [
         sec for sec in sections if counts_by_group.get(sec.group_id, 0) >= 2
     ]
+    if navigated_away_url is not None:
+        raise ExpansionNavigatedAway(
+            navigated_away_url,
+            baseline_html=baseline_html,
+            sections=meaningful_sections,
+        )
     return baseline_html, meaningful_sections

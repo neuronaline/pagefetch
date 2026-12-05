@@ -11,13 +11,14 @@ classifier errs on the side of caution.
 Cleaning levels
 ---------------
 
-- ``minimal``  — only universally safe removals (tracking pixels,
-  already-redundant ``<noscript>`` fallbacks, ``aria-hidden`` chrome,
-  ``display:none`` blocks).
-- ``standard`` — strips cookie/consent banners, advertising slots,
-  navigation, sidebars, footers, and explicit comment/share sections.
-- ``maximum``  — strips all standard non-content chrome plus any
-  remaining auxiliary recommendation and related-content blocks.
+- ``minimal``  — only universally safe removals (1x1 tracking pixels,
+  already-redundant ``<noscript>`` fallbacks, and non-substantive
+  ``hidden`` / ``display:none`` blocks).
+- ``standard`` — additionally strips cookie/consent banners, advertising
+  slots, short ``aria-hidden`` chrome, navigation, sidebars, and site
+  headers/footers outside main content.
+- ``maximum``  — strips all standard non-content chrome plus explicit
+  comment, sharing, and related/recommended content blocks.
 
 All levels are conservative: when in doubt, the tag is kept.
 """
@@ -31,6 +32,7 @@ from typing import Literal
 from bs4 import BeautifulSoup, NavigableString, Tag
 from bs4.element import TemplateString
 
+from ..constants import VALID_CLEANING_LEVELS
 from .sections import HIDDEN_STYLE_RE as _HIDDEN_STYLE_RE, promote_static_panels, unhide_tag
 
 _NOISE_RE = re.compile(
@@ -94,12 +96,14 @@ _NON_CONTENT_ROLES = frozenset(
         "listbox",
     }
 )
-_VALID_CLEANING_LEVELS = frozenset({"minimal", "standard", "maximum"})
-_JS_NOTICE_PHRASES = (
+EXPLICIT_JS_PHRASES: tuple[str, ...] = (
     "enable javascript",
     "javascript is required",
     "you need to enable javascript",
     "please turn on javascript",
+)
+JS_NOTICE_PHRASES: tuple[str, ...] = (
+    *EXPLICIT_JS_PHRASES,
     "requires javascript",
     "javascript is disabled",
     "javascript to run",
@@ -110,12 +114,29 @@ _CONTENT_SLOTS = frozenset({"contents", "content", "main", "body", "article"})
 _EDITORIAL_TAGS = ("p", "article", "section", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol")
 
 
+def is_hidden_tag(tag: Tag) -> bool:
+    """Return True when *tag* carries HTML ``hidden`` or inline CSS hide declarations."""
+    style = str(tag.get("style", "")).lower()
+    return tag.has_attr("hidden") or bool(_HIDDEN_STYLE_RE.search(style))
+
+
+def is_short_aria_hidden_chrome(tag: Tag) -> bool:
+    """Return True for short ``aria-hidden="true"`` chrome (excluding modal-masked app roots)."""
+    return (
+        str(tag.get("aria-hidden", "")).lower() == "true"
+        and tag.name not in {"html", "body", "main", "article"}
+        and str(tag.get("role", "")).lower() != "main"
+        and not _has_main_region(tag)
+        and len(tag.get_text(" ", strip=True)) < 200
+    )
+
+
 def is_js_notice_text(text: str) -> bool:
     """Return True when *text* is a short JavaScript-required notice rather than article content."""
     if len(text) >= 350:
         return False
     lowered = text.lower()
-    return any(phrase in lowered for phrase in _JS_NOTICE_PHRASES)
+    return any(phrase in lowered for phrase in JS_NOTICE_PHRASES)
 
 
 def is_substantive_template(tpl: Tag) -> bool:
@@ -216,6 +237,9 @@ def unwrap_fallbacks(soup: BeautifulSoup) -> None:
                 tpl.unwrap()
 
 
+_UTILITY_CLASS_PREFIXES = ("no-", "without-", "has-", "with-")
+
+
 def _class_list(tag: Tag) -> list[str]:
     """Return ``class`` as a list regardless of parser quirks.
 
@@ -225,8 +249,20 @@ def _class_list(tag: Tag) -> list[str]:
     and silently corrupt the noise-regex matches downstream.
     ``get_attribute_list`` is the parser-agnostic accessor that always
     returns a list — ``or []`` covers the missing-attribute case.
+
+    Utility-class tokens (Tailwind variants such as ``site-header:min-h-…``,
+    arbitrary values such as ``pl-[…]``, and layout flags such as ``no-sidebar``)
+    describe styling or layout state, not the component named by the token,
+    so they are dropped to keep the boilerplate regexes from matching them.
     """
-    return [str(item) for item in (tag.get_attribute_list("class") or []) if item]
+    return [
+        token
+        for item in (tag.get_attribute_list("class") or [])
+        if item
+        and (token := str(item))
+        and not any(ch in token for ch in ":[(")
+        and not token.lower().startswith(_UTILITY_CLASS_PREFIXES)
+    ]
 
 
 def is_substantive_hidden_content(tag: Tag) -> bool:
@@ -247,7 +283,6 @@ def is_substantive_hidden_content(tag: Tag) -> bool:
     identity = f"{tag.get('id', '')} {classes}"
     if (
         _NOISE_RE.search(identity) is not None
-        or _AD_RE.search(identity) is not None
         or _SITE_CHROME_RE.search(identity) is not None
         or _SIDEBAR_RE.search(identity) is not None
     ):
@@ -263,7 +298,7 @@ def is_substantive_hidden_content(tag: Tag) -> bool:
         if parent.name in {"nav", "footer"} and not in_content:
             return False
         p_ident = f"{parent.get('id', '')} {' '.join(_class_list(parent))}"
-        if _NOISE_RE.search(p_ident) is not None or _AD_RE.search(p_ident) is not None:
+        if _NOISE_RE.search(p_ident) is not None:
             return False
 
     text = tag.get_text(" ", strip=True)
@@ -296,11 +331,12 @@ def clean_html(
 ) -> BeautifulSoup:
     """Remove only strongly identified non-content from an HTML document.
 
-    ``minimal`` drops only hidden elements, 1x1 tracking pixels, and empty text blocks.
-    ``standard`` (default) adds ads, consent banners, and aria-hidden overlays while preserving
-    substantive article text.
-    ``maximum`` additionally removes navigation, sidebars, site chrome, and
-    blocks explicitly marked as comments, sharing, or related content.
+    ``minimal`` drops only non-substantive hidden elements, 1x1 tracking pixels, and
+    redundant ``<noscript>`` fallbacks.
+    ``standard`` (default) additionally strips ads, consent banners, short ``aria-hidden``
+    chrome, navigation, sidebars, and site headers/footers outside main content.
+    ``maximum`` additionally strips blocks explicitly marked as comments, sharing, or
+    related/recommended content.
 
     :param html: Input HTML string or parsed BeautifulSoup tree.
     :param cleaning_level: Aggressiveness of noise reduction.
@@ -310,8 +346,8 @@ def clean_html(
     :param fallbacks_unwrapped: Set True when the caller already invoked :func:`unwrap_fallbacks`
         on *html* to avoid a redundant pass.
     """
-    if cleaning_level not in _VALID_CLEANING_LEVELS:
-        raise ValueError(f"cleaning_level must be one of {sorted(_VALID_CLEANING_LEVELS)}")
+    if cleaning_level not in VALID_CLEANING_LEVELS:
+        raise ValueError(f"cleaning_level must be one of {sorted(VALID_CLEANING_LEVELS)}")
     if not isinstance(html, str | BeautifulSoup):
         raise TypeError(
             f"clean_html expects str or BeautifulSoup, got {type(html).__name__}"
@@ -324,11 +360,7 @@ def clean_html(
 
     if not fallbacks_unwrapped or isinstance(html, str):
         unwrap_fallbacks(soup)
-    promote_static_panels(
-        soup,
-        is_substantive_hidden=is_substantive_hidden_content,
-        is_hidden_style=lambda s: bool(_HIDDEN_STYLE_RE.search(s)),
-    )
+    promote_static_panels(soup, is_substantive_hidden=is_substantive_hidden_content)
 
     is_standard_or_max = cleaning_level in ("standard", "maximum")
     is_maximum = cleaning_level == "maximum"
@@ -336,13 +368,11 @@ def clean_html(
     for tag in list(soup.find_all(True)):
         if not isinstance(tag, Tag) or tag.parent is None or tag.attrs is None:
             continue
-        style = str(tag.get("style", "")).lower()
-        hidden = tag.has_attr("hidden") or bool(_HIDDEN_STYLE_RE.search(style))
         tiny_image = tag.name == "img" and str(tag.get("width")) == "1" and str(tag.get("height")) == "1"
         if tiny_image:
             tag.decompose()
             continue
-        if hidden:
+        if is_hidden_tag(tag):
             if is_substantive_hidden_content(tag):
                 unhide_tag(tag)
             else:
@@ -353,20 +383,20 @@ def clean_html(
 
         classes = " ".join(_class_list(tag))
         identity = f"{tag.get('id', '')} {classes}"
-        aria_hidden_attr = str(tag.get("aria-hidden", "")).lower() == "true"
 
         if _NOISE_RE.search(identity) is not None:
             is_ad = _AD_RE.search(identity) is not None
             is_safe_container = (
                 tag.name in {"main", "article"}
+                or str(tag.get("role", "")).lower() == "main"
                 or _CONTENT_CONTAINER_RE.search(identity) is not None
-                or tag.find(["main", "article"]) is not None
+                or _has_main_region(tag)
                 or (not is_ad and _inside_content(tag))
             )
             if not is_safe_container:
                 tag.decompose()
                 continue
-        elif aria_hidden_attr and len(tag.get_text(" ", strip=True)) < 200:
+        elif is_short_aria_hidden_chrome(tag):
             tag.decompose()
             continue
 
@@ -393,41 +423,74 @@ def _inside_content(tag: Tag) -> bool:
     return False
 
 
+def _has_main_region(tag: Tag) -> bool:
+    """Return whether *tag* wraps a main/article region (so it is a page wrapper, not chrome)."""
+    return (
+        tag.find(["main", "article"]) is not None
+        or tag.find(attrs={"role": "main"}) is not None
+    )
+
+
 def _should_remove_boilerplate_tag(tag: Tag, identity: str, *, is_maximum: bool = False) -> bool:
     """Return True if *tag* is unambiguous navigation, sidebar, chrome, or auxiliary boilerplate."""
+    if tag.name in {"main", "article"}:
+        return False
     role = str(tag.get("role", "")).lower()
-    in_content = _inside_content(tag)
-    has_primary_heading = tag.find(["h1", "h2"]) is not None
+    if role == "main":
+        return False
+    if role in {"navigation", "menubar"}:
+        return not _has_main_region(tag)
 
-    is_navigation = (tag.name == "nav" and not in_content) or role in {"navigation", "menubar"}
-    is_sidebar = (
+    nav_cand = tag.name == "nav"
+    sidebar_cand = (
         tag.name == "aside"
         or role == "complementary"
         or _SIDEBAR_RE.search(identity) is not None
-    ) and not in_content
-    is_site_chrome = (
-        (role in {"banner", "contentinfo"} or _SITE_CHROME_RE.search(identity) is not None)
-        and not in_content
-        and not has_primary_heading
     )
-    is_outside_content_header_or_footer = (
-        tag.name in {"header", "footer"}
-        and not in_content
-        and not has_primary_heading
-    )
-    is_auxiliary_block = False
-    if is_maximum and _MAX_BLOCK_RE.search(identity) is not None:
+    chrome_cand = role in {"banner", "contentinfo"} or _SITE_CHROME_RE.search(identity) is not None
+    header_footer_cand = tag.name in {"header", "footer"}
+    aux_cand = is_maximum and _MAX_BLOCK_RE.search(identity) is not None
+    if not (nav_cand or sidebar_cand or chrome_cand or header_footer_cand or aux_cand):
+        return False
+
+    in_content: bool | None = None
+    has_primary_heading: bool | None = None
+    has_main: bool | None = None
+
+    def _get_in_content() -> bool:
+        nonlocal in_content
+        if in_content is None:
+            in_content = _inside_content(tag)
+        return in_content
+
+    def _get_has_primary_heading() -> bool:
+        nonlocal has_primary_heading
+        if has_primary_heading is None:
+            has_primary_heading = tag.find(["h1", "h2"]) is not None
+        return has_primary_heading
+
+    def _get_has_main() -> bool:
+        nonlocal has_main
+        if has_main is None:
+            has_main = _has_main_region(tag)
+        return has_main
+
+    if nav_cand and not _get_in_content() and not _get_has_main():
+        return True
+    # A wrapper that holds the page's main region or its h1 is a layout container,
+    # never a sidebar. Checked lazily, only for candidates that already matched.
+    if sidebar_cand and not _get_in_content() and not _get_has_main() and tag.find("h1") is None:
+        return True
+    if chrome_cand and not _get_in_content() and not _get_has_primary_heading() and not _get_has_main():
+        return True
+    if header_footer_cand and not _get_in_content() and not _get_has_primary_heading() and not _get_has_main():
+        return True
+    if aux_cand:
         is_safe_article = (
-            tag.name in {"html", "body", "main", "article"}
+            tag.name in {"html", "body"}
             or _CONTENT_CONTAINER_RE.search(identity) is not None
-            or tag.find(["main", "article"]) is not None
-            or has_primary_heading
+            or _get_has_main()
+            or _get_has_primary_heading()
         )
-        is_auxiliary_block = not is_safe_article
-    return bool(
-        is_navigation
-        or is_sidebar
-        or is_site_chrome
-        or is_outside_content_header_or_footer
-        or is_auxiliary_block
-    )
+        return not is_safe_article
+    return False

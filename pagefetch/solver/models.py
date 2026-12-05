@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -88,31 +87,24 @@ class SolverProvider(Protocol):
 
 
 class SolverBudget:
-    """Asyncio-safe client-wide call counter for paid/custom solver invocations."""
+    """Client-wide call counter for paid/custom solver invocations."""
 
     def __init__(self, limit: int | None) -> None:
         self.limit = limit
         self._used = 0
-        self._lock = asyncio.Lock()
 
     @property
     def used(self) -> int:
         return self._used
 
-    async def try_reserve(self) -> bool:
-        """Atomically reserve one call slot if within ``limit``."""
-        if self.limit is None:
-            async with self._lock:
-                self._used += 1
-            return True
-        async with self._lock:
-            if self._used >= self.limit:
-                return False
-            self._used += 1
-            return True
+    def try_reserve(self) -> bool:
+        """Reserve one call slot if within ``limit``."""
+        if self.limit is not None and self._used >= self.limit:
+            return False
+        self._used += 1
+        return True
 
-    async def release(self) -> None:
+    def release(self) -> None:
         """Return an unused reservation (e.g. when a provider skips an unsupported task)."""
-        async with self._lock:
-            if self._used > 0:
-                self._used -= 1
+        if self._used > 0:
+            self._used -= 1

@@ -31,12 +31,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
+from ..constants import VALID_PROXIES
 from ..exceptions import ProxyConfigurationError
 
-
-# Public so the config layer and tests can keep their ``frozenset`` in sync
-# without duplicating the literal.
-VALID_PROXY_PROVIDERS = frozenset({"none", "custom", "decodo", "byteful"})
 RESIDENTIAL_PROVIDERS = frozenset({"decodo", "byteful"})
 
 # Schemes accepted by ``custom`` and residential providers.
@@ -411,5 +408,5 @@ def resolve_proxy(provider: str) -> ProxySettings:
 
     raise ProxyConfigurationError(
         f"unsupported proxy provider: {provider!r}. "
-        f"Use one of: {sorted(VALID_PROXY_PROVIDERS)}"
+        f"Use one of: {sorted(VALID_PROXIES)}"
     )

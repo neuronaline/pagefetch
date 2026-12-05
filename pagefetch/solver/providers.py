@@ -190,15 +190,9 @@ class _JsonTaskClient:
         consecutive_poll_errors = 0
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise SolverError(
-                    f"{provider_name} timed out after {timeout:.1f}s waiting for solution",
-                    code="solver_timeout",
-                    retryable=True,
-                    provider=provider_name,
-                )
-            await asyncio.sleep(min(wait_s, remaining))
-            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(min(wait_s, remaining))
+                remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SolverError(
                     f"{provider_name} timed out after {timeout:.1f}s waiting for solution",
@@ -241,121 +235,147 @@ class _JsonTaskClient:
             wait_s = poll_interval
 
 
-class CapSolverProvider:
+_SITEKEY_KINDS: frozenset[str] = frozenset(
+    {
+        "recaptcha_v2",
+        "recaptcha_v2_enterprise",
+        "recaptcha_v3",
+        "recaptcha_v3_enterprise",
+        "turnstile",
+        "hcaptcha",
+    }
+)
+
+
+class _JsonApiSolverProvider:
+    """Shared base for CapSolver and 2Captcha JSON API v2 providers."""
+
+    name: str
+    _default_base_url: str
+    _initial_delay: float
+    _poll_interval: float
+    _include_solution_ua: bool = False
+
+    def __init__(self, api_key: str, *, base_url: str | None = None) -> None:
+        self._client = _JsonTaskClient(base_url or self._default_base_url, api_key)
+
+    def _supports_cloudflare_challenge(self, ctx: ChallengeContext) -> bool:
+        return False
+
+    def supports(self, ctx: ChallengeContext) -> bool:
+        if ctx.kind in _SITEKEY_KINDS:
+            return bool(ctx.sitekey)
+        if ctx.kind == "cloudflare_challenge":
+            return self._supports_cloudflare_challenge(ctx)
+        return False
+
+    def _unsupported(self, message: str, *, code: str = "ERROR_TASK_NOT_SUPPORTED") -> SolverError:
+        return SolverError(message, code=code, unsupported=True, provider=self.name)
+
+    @staticmethod
+    def _sitekey_task(task_type: str, ctx: ChallengeContext, **optional_fields: Any) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "type": task_type,
+            "websiteURL": ctx.url,
+            "websiteKey": ctx.sitekey,
+        }
+        for key, value in optional_fields.items():
+            if value is not None:
+                task[key] = value
+        return task
+
+    def _build_task(self, ctx: ChallengeContext) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _extract_solution(self, ctx: ChallengeContext, sol: dict[str, Any]) -> SolverSolution:
+        token = sol.get("gRecaptchaResponse") or sol.get("token")
+        if not token or not isinstance(token, str):
+            raise SolverError(
+                f"{self.name} returned empty token for {ctx.kind}",
+                code="solver_empty_solution",
+                provider=self.name,
+            )
+        return SolverSolution(
+            provider=self.name,
+            token=token,
+            user_agent=sol.get("userAgent") if self._include_solution_ua else None,
+        )
+
+    async def solve(self, ctx: ChallengeContext, *, timeout: float) -> SolverSolution:
+        task = self._build_task(ctx)
+        sol = await self._client.create_and_poll(
+            self.name,
+            task,
+            timeout=timeout,
+            initial_delay=self._initial_delay,
+            poll_interval=self._poll_interval,
+        )
+        return self._extract_solution(ctx, sol)
+
+
+class CapSolverProvider(_JsonApiSolverProvider):
     """CapSolver JSON API v2 provider."""
 
     name = "capsolver"
+    _default_base_url = CAPSOLVER_API_URL
+    _initial_delay = 2.0
+    _poll_interval = 3.0
 
-    def __init__(self, api_key: str, *, base_url: str = CAPSOLVER_API_URL) -> None:
-        self._client = _JsonTaskClient(base_url, api_key)
+    _RECAPTCHA_TYPES: dict[str, str] = {
+        "recaptcha_v2": "ReCaptchaV2TaskProxyLess",
+        "recaptcha_v2_enterprise": "ReCaptchaV2EnterpriseTaskProxyLess",
+        "recaptcha_v3": "ReCaptchaV3TaskProxyLess",
+        "recaptcha_v3_enterprise": "ReCaptchaV3EnterpriseTaskProxyLess",
+    }
 
-    def supports(self, ctx: ChallengeContext) -> bool:
-        if ctx.kind in {
-            "recaptcha_v2",
-            "recaptcha_v2_enterprise",
-            "recaptcha_v3",
-            "recaptcha_v3_enterprise",
-            "turnstile",
-            "hcaptcha",
-        }:
-            return bool(ctx.sitekey)
-        if ctx.kind == "cloudflare_challenge":
-            return _format_capsolver_proxy(ctx.proxy_url) is not None
-        return False
+    def _supports_cloudflare_challenge(self, ctx: ChallengeContext) -> bool:
+        return _format_capsolver_proxy(ctx.proxy_url) is not None
 
     def _build_task(self, ctx: ChallengeContext) -> dict[str, Any]:
-        if ctx.kind == "recaptcha_v2":
-            task: dict[str, Any] = {
-                "type": "ReCaptchaV2TaskProxyLess",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-                "isInvisible": ctx.is_invisible,
-            }
-            if ctx.action:
-                task["pageAction"] = ctx.action
-            if ctx.api_domain:
-                task["apiDomain"] = ctx.api_domain
-            if ctx.enterprise_payload and ctx.enterprise_payload.get("s"):
-                task["recaptchaDataSValue"] = str(ctx.enterprise_payload["s"])
-            return task
-
-        if ctx.kind == "recaptcha_v2_enterprise":
-            task = {
-                "type": "ReCaptchaV2EnterpriseTaskProxyLess",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-                "isInvisible": ctx.is_invisible,
-            }
-            if ctx.action:
-                task["pageAction"] = ctx.action
-            if ctx.enterprise_payload:
-                task["enterprisePayload"] = ctx.enterprise_payload
-            if ctx.api_domain:
-                task["apiDomain"] = ctx.api_domain
-            return task
-
-        if ctx.kind == "recaptcha_v3":
-            task = {
-                "type": "ReCaptchaV3TaskProxyLess",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-            }
-            if ctx.action:
-                task["pageAction"] = ctx.action
-            if ctx.api_domain:
-                task["apiDomain"] = ctx.api_domain
-            return task
-
-        if ctx.kind == "recaptcha_v3_enterprise":
-            task = {
-                "type": "ReCaptchaV3EnterpriseTaskProxyLess",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-            }
-            if ctx.action:
-                task["pageAction"] = ctx.action
-            if ctx.enterprise_payload:
-                task["enterprisePayload"] = ctx.enterprise_payload
-            if ctx.api_domain:
-                task["apiDomain"] = ctx.api_domain
-            return task
+        if ctx.kind in self._RECAPTCHA_TYPES:
+            is_v2 = ctx.kind.startswith("recaptcha_v2")
+            is_enterprise = ctx.kind.endswith("_enterprise")
+            data_s = (
+                str(ctx.enterprise_payload["s"])
+                if ctx.kind == "recaptcha_v2" and ctx.enterprise_payload and ctx.enterprise_payload.get("s")
+                else None
+            )
+            return self._sitekey_task(
+                self._RECAPTCHA_TYPES[ctx.kind],
+                ctx,
+                isInvisible=ctx.is_invisible if is_v2 else None,
+                pageAction=ctx.action or None,
+                apiDomain=ctx.api_domain or None,
+                enterprisePayload=ctx.enterprise_payload if is_enterprise and ctx.enterprise_payload else None,
+                recaptchaDataSValue=data_s,
+            )
 
         if ctx.kind == "turnstile":
-            task = {
-                "type": "AntiTurnstileTaskProxyLess",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
+            metadata = {
+                k: v for k, v in (("action", ctx.action), ("cdata", ctx.cdata)) if v
             }
-            metadata: dict[str, str] = {}
-            if ctx.action:
-                metadata["action"] = ctx.action
-            if ctx.cdata:
-                metadata["cdata"] = ctx.cdata
-            if metadata:
-                task["metadata"] = metadata
-            return task
+            return self._sitekey_task(
+                "AntiTurnstileTaskProxyLess",
+                ctx,
+                metadata=metadata or None,
+            )
 
         if ctx.kind == "hcaptcha":
-            task = {
-                "type": "HCaptchaTaskProxyLess",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-                "isInvisible": ctx.is_invisible,
-            }
-            if ctx.enterprise_payload:
-                task["enterprisePayload"] = ctx.enterprise_payload
-            return task
+            return self._sitekey_task(
+                "HCaptchaTaskProxyLess",
+                ctx,
+                isInvisible=ctx.is_invisible,
+                enterprisePayload=ctx.enterprise_payload or None,
+            )
 
         if ctx.kind == "cloudflare_challenge":
             proxy_str = _format_capsolver_proxy(ctx.proxy_url)
             if not proxy_str:
-                raise SolverError(
+                raise self._unsupported(
                     "capsolver AntiCloudflareTask requires a configured proxy",
                     code="missing_proxy",
-                    unsupported=True,
-                    provider=self.name,
                 )
-            task = {
+            task: dict[str, Any] = {
                 "type": "AntiCloudflareTask",
                 "websiteURL": ctx.url,
                 "proxy": proxy_str,
@@ -366,22 +386,9 @@ class CapSolverProvider:
                 task["userAgent"] = ctx.user_agent
             return task
 
-        raise SolverError(
-            f"capsolver does not support challenge kind {ctx.kind!r}",
-            code="ERROR_TASK_NOT_SUPPORTED",
-            unsupported=True,
-            provider=self.name,
-        )
+        raise self._unsupported(f"capsolver does not support challenge kind {ctx.kind!r}")
 
-    async def solve(self, ctx: ChallengeContext, *, timeout: float) -> SolverSolution:
-        task = self._build_task(ctx)
-        sol = await self._client.create_and_poll(
-            self.name,
-            task,
-            timeout=timeout,
-            initial_delay=2.0,
-            poll_interval=3.0,
-        )
+    def _extract_solution(self, ctx: ChallengeContext, sol: dict[str, Any]) -> SolverSolution:
         if ctx.kind == "cloudflare_challenge":
             cookies = sol.get("cookies")
             if not cookies:
@@ -395,159 +402,77 @@ class CapSolverProvider:
                 cookies=cookies,
                 user_agent=sol.get("userAgent"),
             )
-
-        token = sol.get("gRecaptchaResponse") or sol.get("token")
-        if not token or not isinstance(token, str):
-            raise SolverError(
-                f"capsolver returned empty token for {ctx.kind}",
-                code="solver_empty_solution",
-                provider=self.name,
-            )
-        return SolverSolution(provider=self.name, token=token)
+        return super()._extract_solution(ctx, sol)
 
 
-class TwoCaptchaProvider:
+class TwoCaptchaProvider(_JsonApiSolverProvider):
     """2Captcha JSON API v2 provider."""
 
     name = "2captcha"
+    _default_base_url = TWOCAPTCHA_API_URL
+    _initial_delay = 3.0
+    _poll_interval = 5.0
+    _include_solution_ua = True
 
-    def __init__(self, api_key: str, *, base_url: str = TWOCAPTCHA_API_URL) -> None:
-        self._client = _JsonTaskClient(base_url, api_key)
+    _RECAPTCHA_TYPES: dict[str, str] = {
+        "recaptcha_v2": "RecaptchaV2TaskProxyless",
+        "recaptcha_v2_enterprise": "RecaptchaV2EnterpriseTaskProxyless",
+        "recaptcha_v3": "RecaptchaV3TaskProxyless",
+        "recaptcha_v3_enterprise": "RecaptchaV3TaskProxyless",
+    }
 
-    def supports(self, ctx: ChallengeContext) -> bool:
-        if ctx.kind in {
-            "recaptcha_v2",
-            "recaptcha_v2_enterprise",
-            "recaptcha_v3",
-            "recaptcha_v3_enterprise",
-            "turnstile",
-            "hcaptcha",
-        }:
-            return bool(ctx.sitekey)
-        if ctx.kind == "cloudflare_challenge":
-            return bool(ctx.sitekey and (ctx.cdata or ctx.pagedata))
-        return False
+    def _supports_cloudflare_challenge(self, ctx: ChallengeContext) -> bool:
+        return bool(ctx.sitekey and (ctx.cdata or ctx.pagedata))
 
     def _build_task(self, ctx: ChallengeContext) -> dict[str, Any]:
-        if ctx.kind == "recaptcha_v2":
-            task: dict[str, Any] = {
-                "type": "RecaptchaV2TaskProxyless",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-                "isInvisible": ctx.is_invisible,
-            }
-            if ctx.api_domain:
-                task["apiDomain"] = ctx.api_domain
-            if ctx.enterprise_payload and ctx.enterprise_payload.get("s"):
-                task["recaptchaDataSValue"] = str(ctx.enterprise_payload["s"])
-            return task
-
-        if ctx.kind == "recaptcha_v2_enterprise":
-            task = {
-                "type": "RecaptchaV2EnterpriseTaskProxyless",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-                "isInvisible": ctx.is_invisible,
-            }
-            if ctx.enterprise_payload:
-                task["enterprisePayload"] = ctx.enterprise_payload
-            if ctx.api_domain:
-                task["apiDomain"] = ctx.api_domain
-            if ctx.user_agent:
-                task["userAgent"] = ctx.user_agent
-            return task
-
-        if ctx.kind == "recaptcha_v3":
-            task = {
-                "type": "RecaptchaV3TaskProxyless",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-                "minScore": 0.7,
-            }
-            if ctx.action:
-                task["pageAction"] = ctx.action
-            if ctx.api_domain:
-                task["apiDomain"] = ctx.api_domain
-            return task
-
-        if ctx.kind == "recaptcha_v3_enterprise":
-            task = {
-                "type": "RecaptchaV3TaskProxyless",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-                "minScore": 0.7,
-                "isEnterprise": True,
-            }
-            if ctx.action:
-                task["pageAction"] = ctx.action
-            if ctx.api_domain:
-                task["apiDomain"] = ctx.api_domain
-            if ctx.enterprise_payload:
-                task["enterprisePayload"] = ctx.enterprise_payload
-            return task
+        if ctx.kind in self._RECAPTCHA_TYPES:
+            is_v2 = ctx.kind.startswith("recaptcha_v2")
+            is_v3 = not is_v2
+            is_enterprise = ctx.kind.endswith("_enterprise")
+            data_s = (
+                str(ctx.enterprise_payload["s"])
+                if ctx.kind == "recaptcha_v2" and ctx.enterprise_payload and ctx.enterprise_payload.get("s")
+                else None
+            )
+            return self._sitekey_task(
+                self._RECAPTCHA_TYPES[ctx.kind],
+                ctx,
+                isInvisible=ctx.is_invisible if is_v2 else None,
+                minScore=0.7 if is_v3 else None,
+                isEnterprise=True if ctx.kind == "recaptcha_v3_enterprise" else None,
+                pageAction=(ctx.action or None) if is_v3 else None,
+                apiDomain=ctx.api_domain or None,
+                enterprisePayload=ctx.enterprise_payload if is_enterprise and ctx.enterprise_payload else None,
+                recaptchaDataSValue=data_s,
+                userAgent=(ctx.user_agent or None) if ctx.kind == "recaptcha_v2_enterprise" else None,
+            )
 
         if ctx.kind in {"turnstile", "cloudflare_challenge"}:
             if not ctx.sitekey:
-                raise SolverError(
-                    "2captcha TurnstileTaskProxyless requires sitekey",
-                    code="ERROR_TASK_NOT_SUPPORTED",
-                    unsupported=True,
-                    provider=self.name,
-                )
-            task = {
-                "type": "TurnstileTaskProxyless",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-            }
-            if ctx.action:
-                task["action"] = ctx.action
-            if ctx.cdata:
-                task["data"] = ctx.cdata
-            if ctx.pagedata:
-                task["pagedata"] = ctx.pagedata
-            if ctx.user_agent:
-                task["userAgent"] = ctx.user_agent
-            return task
+                raise self._unsupported("2captcha TurnstileTaskProxyless requires sitekey")
+            return self._sitekey_task(
+                "TurnstileTaskProxyless",
+                ctx,
+                action=ctx.action or None,
+                data=ctx.cdata or None,
+                pagedata=ctx.pagedata or None,
+                userAgent=ctx.user_agent or None,
+            )
 
         if ctx.kind == "hcaptcha":
-            task = {
-                "type": "HCaptchaTaskProxyless",
-                "websiteURL": ctx.url,
-                "websiteKey": ctx.sitekey,
-                "isInvisible": ctx.is_invisible,
-            }
-            if ctx.enterprise_payload and ctx.enterprise_payload.get("rqdata"):
-                task["data"] = str(ctx.enterprise_payload["rqdata"])
-            return task
-
-        raise SolverError(
-            f"2captcha does not support challenge kind {ctx.kind!r}",
-            code="ERROR_TASK_NOT_SUPPORTED",
-            unsupported=True,
-            provider=self.name,
-        )
-
-    async def solve(self, ctx: ChallengeContext, *, timeout: float) -> SolverSolution:
-        task = self._build_task(ctx)
-        sol = await self._client.create_and_poll(
-            self.name,
-            task,
-            timeout=timeout,
-            initial_delay=3.0,
-            poll_interval=5.0,
-        )
-        token = sol.get("gRecaptchaResponse") or sol.get("token")
-        if not token or not isinstance(token, str):
-            raise SolverError(
-                f"2captcha returned empty token for {ctx.kind}",
-                code="solver_empty_solution",
-                provider=self.name,
+            rqdata = (
+                str(ctx.enterprise_payload["rqdata"])
+                if ctx.enterprise_payload and ctx.enterprise_payload.get("rqdata")
+                else None
             )
-        return SolverSolution(
-            provider=self.name,
-            token=token,
-            user_agent=sol.get("userAgent"),
-        )
+            return self._sitekey_task(
+                "HCaptchaTaskProxyless",
+                ctx,
+                isInvisible=ctx.is_invisible,
+                data=rqdata,
+            )
+
+        raise self._unsupported(f"2captcha does not support challenge kind {ctx.kind!r}")
 
 
 @dataclass(slots=True)
@@ -586,7 +511,7 @@ class SolverChain:
         last_error: SolverError | None = None
 
         if self.custom_solver is not None:
-            if not await self.budget.try_reserve():
+            if not self.budget.try_reserve():
                 raise SolverError(
                     "max_solver_calls budget exhausted",
                     code="solver_budget_exhausted",
@@ -602,7 +527,7 @@ class SolverChain:
                     elif isinstance(raw_sol, SolverSolution) and (raw_sol.token or raw_sol.cookies):
                         return raw_sol, None
                 # Hook declined to solve (returned None/empty): release budget and continue chain.
-                await self.budget.release()
+                self.budget.release()
             except TimeoutError:
                 first_failed = "custom"
                 last_error = SolverError(
@@ -627,7 +552,7 @@ class SolverChain:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            if not await self.budget.try_reserve():
+            if not self.budget.try_reserve():
                 if last_error is not None:
                     _LOGGER.warning(
                         "Skipping fallback to %s for %s: max_solver_calls budget exhausted",
@@ -653,29 +578,6 @@ class SolverChain:
                 else:
                     _LOGGER.info("Solver %s succeeded for %s (%s)", sol.provider, ctx.url, ctx.kind)
                 return sol, first_failed
-            except SolverError as exc:
-                if exc.unsupported:
-                    await self.budget.release()
-                if first_failed is None:
-                    first_failed = provider.name
-                    fallback_src = None
-                else:
-                    fallback_src = first_failed if first_failed != provider.name else None
-                last_error = SolverError(
-                    str(exc),
-                    code=exc.code,
-                    retryable=exc.retryable,
-                    unsupported=exc.unsupported,
-                    provider=exc.provider or provider.name,
-                    fallback_from=fallback_src,
-                )
-                _LOGGER.warning(
-                    "Solver %s failed for %s (%s): %s",
-                    provider.name,
-                    ctx.url,
-                    ctx.kind,
-                    exc,
-                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -684,17 +586,37 @@ class SolverChain:
                     fallback_src = None
                 else:
                     fallback_src = first_failed if first_failed != provider.name else None
-                last_error = SolverError(
-                    f"{provider.name} unexpected error: {exc}",
-                    provider=provider.name,
-                    fallback_from=fallback_src,
-                )
-                _LOGGER.warning(
-                    "Solver %s raised unexpected error for %s: %s",
-                    provider.name,
-                    ctx.url,
-                    exc,
-                )
+
+                if isinstance(exc, SolverError):
+                    if exc.unsupported:
+                        self.budget.release()
+                    last_error = SolverError(
+                        str(exc),
+                        code=exc.code,
+                        retryable=exc.retryable,
+                        unsupported=exc.unsupported,
+                        provider=exc.provider or provider.name,
+                        fallback_from=fallback_src,
+                    )
+                    _LOGGER.warning(
+                        "Solver %s failed for %s (%s): %s",
+                        provider.name,
+                        ctx.url,
+                        ctx.kind,
+                        exc,
+                    )
+                else:
+                    last_error = SolverError(
+                        f"{provider.name} unexpected error: {exc}",
+                        provider=provider.name,
+                        fallback_from=fallback_src,
+                    )
+                    _LOGGER.warning(
+                        "Solver %s raised unexpected error for %s: %s",
+                        provider.name,
+                        ctx.url,
+                        exc,
+                    )
 
         if last_error is not None:
             raise last_error

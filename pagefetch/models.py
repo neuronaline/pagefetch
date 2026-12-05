@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from dataclasses import KW_ONLY, asdict, dataclass, fields, is_dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -15,6 +15,37 @@ _LOGGER = logging.getLogger("pagefetch.models")
 # payload never balloons even for pages with megabyte-sized inline scripts.
 _COMPACT_INLINE_PREVIEW = 160
 _COMPACT_STRUCTURE_SCHEMA = "pagefetch.structure.compact.v1"
+
+# Attribute whitelist applied during compact serialization to keep tree payloads focused.
+_COMPACT_ATTR_WHITELIST = frozenset(
+    {
+        "id",
+        "class",
+        "role",
+        "data-testid",
+        "data-test",
+        "data-id",
+        "aria-label",
+        "aria-labelledby",
+        "aria-describedby",
+        "href",
+        "name",
+        "type",
+        "value",
+        "placeholder",
+        "title",
+        "alt",
+        "src",
+        "for",
+        "disabled",
+        "hidden",
+        "target",
+        "rel",
+        "tabindex",
+        "contenteditable",
+    }
+)
+_ACTION_VALUE_ALIASES = ("text", "script", "key", "milliseconds", "direction", "seconds")
 
 
 @dataclass(slots=True)
@@ -140,16 +171,18 @@ class PageAction:
         key: Any = None,
         milliseconds: Any = None,
         direction: Any = None,
+        seconds: Any = None,
     ) -> None:
         self.type = type
         self.selector = selector
-        val = value
-        if val is None:
-            for candidate in (text, script, key, milliseconds, direction):
-                if candidate is not None:
-                    val = candidate
-                    break
-        self.value = val
+        self.value = next(
+            (
+                candidate
+                for candidate in (value, text, script, key, milliseconds, direction, seconds)
+                if candidate is not None
+            ),
+            None,
+        )
         self.timeout = timeout
         self.optional = optional
 
@@ -171,18 +204,13 @@ class PageAction:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PageAction:
-        val = data.get("value")
-        if val is None:
-            for k in ("text", "script", "key", "milliseconds", "direction", "seconds"):
-                if data.get(k) is not None:
-                    val = data.get(k)
-                    break
         return cls(
             type=str(data.get("type", "")),
             selector=data.get("selector"),
-            value=val,
+            value=data.get("value"),
             timeout=float(data["timeout"]) if data.get("timeout") is not None else None,
             optional=bool(data.get("optional", False)),
+            **{alias: data.get(alias) for alias in _ACTION_VALUE_ALIASES},
         )
 
 
@@ -231,8 +259,17 @@ class StructureNode:
             payload["path"] = self.path
         if (not compact or self.interactive) and self.unique_selector:
             payload["unique_selector"] = self.unique_selector
-        if self.attrs:
-            payload["attrs"] = self.attrs
+        attrs = (
+            {
+                key: val
+                for key, val in self.attrs.items()
+                if key in _COMPACT_ATTR_WHITELIST or key.startswith("aria-")
+            }
+            if compact
+            else self.attrs
+        )
+        if attrs:
+            payload["attrs"] = attrs
         if self.text:
             payload["text"] = self.text
         if self.interactive:
@@ -281,28 +318,12 @@ class ScriptInfo:
     """An external script reference discovered on the page."""
 
     url: str
+    _: KW_ONLY
     type: str | None = None
     async_: bool = False
     defer: bool = False
     integrity: str | None = None
     crossorigin: str | None = None
-
-    def __init__(
-        self,
-        url: str,
-        *,
-        type: str | None = None,
-        async_: bool = False,
-        defer: bool = False,
-        integrity: str | None = None,
-        crossorigin: str | None = None,
-    ) -> None:
-        self.url = url
-        self.type = type
-        self.async_ = async_
-        self.defer = defer
-        self.integrity = integrity
-        self.crossorigin = crossorigin
 
 
 @dataclass(slots=True)
@@ -526,46 +547,82 @@ class FetchResult:
         base64-encoded ``screenshot`` field alongside ``screenshot_format``.
         Screenshots are never serialized by default.
         """
-        output: dict[str, Any] = {}
-        for field in fields(self):
-            if field.name == "html" and not include_html:
-                continue
-            if field.name == "structure" and not include_structure:
-                continue
-            if field.name == "screenshot" and not include_screenshot:
-                continue
-            value = getattr(self, field.name)
-            if field.name == "actions_executed" and not value:
-                continue
-            if field.name == "xhr_responses" and not value:
-                continue
-            if field.name == "sections" and not value:
-                continue
-            if field.name == "solver_info" and value is None:
-                continue
-            if isinstance(value, datetime):
-                output[field.name] = value.isoformat()
-            elif field.name in {"links", "images"}:
-                output[field.name] = [asdict(item) for item in value]
-            elif field.name == "actions_executed" and value is not None:
-                output[field.name] = [asdict(item) if is_dataclass(item) else dict(item) for item in value]
-            elif field.name == "xhr_responses" and value is not None:
-                output[field.name] = [asdict(item) if is_dataclass(item) else dict(item) for item in value]
-            elif field.name == "sections" and value is not None:
-                output[field.name] = [
-                    item.to_dict(include_html=include_html) if isinstance(item, ExpandedSection) else dict(item)
-                    for item in value
-                ]
-            elif field.name == "error" and value is not None:
-                output[field.name] = value.to_dict() if hasattr(value, "to_dict") else asdict(value)
-            elif field.name == "solver_info" and value is not None:
-                output[field.name] = value.to_dict() if hasattr(value, "to_dict") else asdict(value)
-            elif field.name == "structure" and value is not None:
-                output[field.name] = value.to_dict(compact=compact_structure)
-            elif field.name == "screenshot" and value is not None:
-                output[field.name] = base64.b64encode(value).decode("ascii")
-            else:
-                output[field.name] = value
+        output: dict[str, Any] = {
+            "url": self.url,
+            "final_url": self.final_url,
+            "status_code": self.status_code,
+            "success": self.success,
+            "content_type": self.content_type,
+            "encoding": self.encoding,
+            "title": self.title,
+            "markdown": self.markdown,
+        }
+        if include_html:
+            output["html"] = self.html
+        output.update(
+            {
+                "text": self.text,
+                "metadata": self.metadata,
+                "links": [asdict(item) for item in self.links],
+                "images": [asdict(item) for item in self.images],
+            }
+        )
+        if include_structure:
+            output["structure"] = (
+                self.structure.to_dict(compact=compact_structure)
+                if self.structure is not None
+                else None
+            )
+        if include_screenshot:
+            output["screenshot"] = (
+                base64.b64encode(self.screenshot).decode("ascii")
+                if self.screenshot is not None
+                else None
+            )
+        output.update(
+            {
+                "screenshot_format": self.screenshot_format,
+                "fetch_method": self.fetch_method,
+                "proxy_provider": self.proxy_provider,
+                "content_confidence": self.content_confidence,
+                "from_cache": self.from_cache,
+                "duration_ms": self.duration_ms,
+                "fetched_at": (
+                    self.fetched_at.isoformat()
+                    if isinstance(self.fetched_at, datetime)
+                    else self.fetched_at
+                ),
+                "warnings": self.warnings,
+                "error": (
+                    self.error.to_dict()
+                    if self.error is not None and hasattr(self.error, "to_dict")
+                    else (asdict(self.error) if self.error is not None else None)
+                ),
+            }
+        )
+        if self.actions_executed:
+            output["actions_executed"] = [
+                asdict(item) if is_dataclass(item) else dict(item)
+                for item in self.actions_executed
+            ]
+        if self.xhr_responses:
+            output["xhr_responses"] = [
+                asdict(item) if is_dataclass(item) else dict(item)
+                for item in self.xhr_responses
+            ]
+        if self.sections:
+            output["sections"] = [
+                item.to_dict(include_html=include_html)
+                if isinstance(item, ExpandedSection)
+                else dict(item)
+                for item in self.sections
+            ]
+        if self.solver_info is not None:
+            output["solver_info"] = (
+                self.solver_info.to_dict()
+                if hasattr(self.solver_info, "to_dict")
+                else asdict(self.solver_info)
+            )
         return output
 
     def json(

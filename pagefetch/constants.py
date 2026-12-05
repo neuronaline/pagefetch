@@ -7,7 +7,5 @@ SAFE_RESPONSE_HEADERS = frozenset(
     {"cache-control", "content-language", "content-location", "date", "etag", "last-modified"}
 )
 
-from .processing.challenges import (  # noqa: E402
-    WAF_CHALLENGE_MARKERS as WAF_CHALLENGE_MARKERS,
-    looks_like_waf_challenge as looks_like_waf_challenge,
-)
+VALID_PROXIES = frozenset({"none", "custom", "decodo", "byteful"})
+VALID_CLEANING_LEVELS = frozenset({"minimal", "standard", "maximum"})

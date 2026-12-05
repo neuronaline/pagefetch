@@ -160,10 +160,8 @@ def promote_static_panels(
     soup: BeautifulSoup,
     *,
     is_substantive_hidden: Callable[[Tag], bool],
-    is_hidden_style: Callable[[str], bool] | None = None,
 ) -> None:
     """Unhide and annotate static multi-tab panels already present in SSR HTML."""
-    hidden_check = is_hidden_style or (lambda s: bool(HIDDEN_STYLE_RE.search(s)))
     candidates: list[Tag] = []
     for tag in soup.find_all(True):
         if not isinstance(tag, Tag) or tag.attrs is None or tag.parent is None:
@@ -176,7 +174,7 @@ def promote_static_panels(
         if not is_tab_panel_tag(tag):
             continue
         style = str(tag.get("style", "")).lower()
-        is_hidden = tag.has_attr("hidden") or hidden_check(style)
+        is_hidden = tag.has_attr("hidden") or bool(HIDDEN_STYLE_RE.search(style))
         if is_hidden and not is_substantive_hidden(tag):
             continue
         if not is_hidden and len(tag.get_text(" ", strip=True)) < 15:

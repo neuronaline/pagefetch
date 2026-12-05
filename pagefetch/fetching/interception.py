@@ -5,21 +5,36 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
 from ..models import CapturedXHR
 from ..processing.challenges import CHALLENGE_DOMAINS, CHALLENGE_PATH_PREFIXES
 from ..processing.pipeline import is_unsupported_binary_response, parse_content_type
+from ..utils.headers import CREDENTIAL_HEADERS, header_value
 from ..utils.urls import _precheck_host_safety, async_is_safe_host, registrable_host
 from .actions import matches_xhr_pattern
 
 _NETWORK_SCHEMES: frozenset[str] = frozenset({"http", "https", "ws", "wss"})
 _SAFE_NON_NETWORK_SCHEMES: frozenset[str] = frozenset({"about", "data", "blob"})
-_CREDENTIAL_HEADERS: frozenset[str] = frozenset(
-    {"authorization", "cookie", "proxy-authorization"}
-)
+
+
+def _is_prefetch_request(headers: Mapping[str, str] | None) -> bool:
+    """Return True for speculative prefetches (Next.js RSC/data, link rel=prefetch).
+
+    Their responses are never rendered, so aborting them cannot change extracted content.
+    """
+    if not headers:
+        return False
+    for key in ("next-router-prefetch", "x-middleware-prefetch"):
+        val = header_value(headers, key).strip().lower()
+        if val and val not in {"0", "false"}:
+            return True
+    purpose = (
+        f"{header_value(headers, 'purpose')} {header_value(headers, 'sec-purpose')}"
+    ).lower()
+    return "prefetch" in purpose or header_value(headers, "x-moz").strip().lower() == "prefetch"
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int] | None:
@@ -114,6 +129,7 @@ class PageNetworkTracker:
         self._pending_ssrf_tasks: set[asyncio.Task[Any]] = set()
         self._total_xhr_bytes = 0
         self._page: Any = None
+        self.prefetch_blocked = 0
 
     def activity(self) -> tuple[int, float]:
         """Return ``(in_flight_request_count, last_activity_monotonic)``."""
@@ -229,17 +245,9 @@ class PageNetworkTracker:
                         hdr_copy = dict(raw_headers)
                         self.last_document_headers = hdr_copy
                         if resp.status < 400:
-                            ct_val = ""
-                            cd_val = ""
-                            cl_val = ""
-                            for k, v in hdr_copy.items():
-                                lk = str(k).lower()
-                                if lk == "content-type":
-                                    ct_val = str(v)
-                                elif lk == "content-disposition":
-                                    cd_val = str(v)
-                                elif lk == "content-length":
-                                    cl_val = str(v).strip()
+                            ct_val = header_value(hdr_copy, "content-type")
+                            cd_val = header_value(hdr_copy, "content-disposition")
+                            cl_val = header_value(hdr_copy, "content-length").strip()
                             if is_unsupported_binary_response(ct_val, resp.url, cd_val):
                                 self.unsupported_content_type = parse_content_type(ct_val)
                                 self.abort_event.set()
@@ -329,6 +337,14 @@ class PageNetworkTracker:
             for d in CHALLENGE_DOMAINS
         ) or any(req_path.startswith(p) for p in CHALLENGE_PATH_PREFIXES)
 
+        if not is_main_doc and not is_challenge_host and _is_prefetch_request(request.headers):
+            self.prefetch_blocked += 1
+            try:
+                await route.abort()
+            except Exception:
+                pass
+            return
+
         is_blocked_type = False if is_challenge_host else (res_type in self._blocked_types)
         is_tracker = bool(
             not is_challenge_host
@@ -368,7 +384,7 @@ class PageNetworkTracker:
                     for k, v in (await request.all_headers()).items()
                     if not k.startswith(":")
                     and k.lower() != "host"
-                    and k.lower() not in _CREDENTIAL_HEADERS
+                    and k.lower() not in CREDENTIAL_HEADERS
                 }
                 await route.continue_(headers=stripped_hdrs)
             else:

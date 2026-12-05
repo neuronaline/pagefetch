@@ -22,10 +22,9 @@ from .config import (
     VALID_STEALTH_LEVELS,
     PageFetchConfig,
     _normalize_headers_input,
-    merge_headers,
 )
-from .fetching.actions import normalize_actions
 from .models import PageAction
+from .utils.headers import merge_headers
 from .utils.rendering import render_results
 from .utils.urls import read_urls_from_file
 
@@ -293,7 +292,7 @@ async def run_batch(
     actions: Sequence[PageAction | dict[str, Any] | str] | None = None,
     capture_xhr: bool | str | Sequence[str] = False,
 ) -> int:
-    """Run a fetch/extract batch using *config* and write results.
+    """Run a fetch batch using *config* and write results.
 
     Returns 0 on full success, 1 if every URL failed, 3 on partial failure.
     Validation errors (empty URL list, bad inputs) raise ``ValueError``.
@@ -302,27 +301,17 @@ async def run_batch(
         raise ValueError("the input file does not contain any URLs")
     extract_structure = output_format in {"structure", "raw"}
     include_screenshot = screenshot != "none" and output_format in {"raw", "json"}
-    use_extract = extract_structure or screenshot != "none"
     async with PageFetch(config=config) as client:
-        if use_extract:
-            results = await client.extract_many(
-                urls,
-                structure=extract_structure,
-                screenshot=screenshot,
-                screenshot_format=screenshot_format,
-                headers=headers,
-                cookies=cookies,
-                actions=actions,
-                capture_xhr=capture_xhr,
-            )
-        else:
-            results = await client.fetch_many(
-                urls,
-                headers=headers,
-                cookies=cookies,
-                actions=actions,
-                capture_xhr=capture_xhr,
-            )
+        results = await client.fetch_many(
+            urls,
+            structure=extract_structure,
+            screenshot=screenshot,
+            screenshot_format=screenshot_format,
+            headers=headers,
+            cookies=cookies,
+            actions=actions,
+            capture_xhr=capture_xhr,
+        )
     rendered = render_results(
         results,
         output_format,
@@ -362,9 +351,7 @@ async def _run(args: argparse.Namespace) -> int:
     screenshot = getattr(args, "screenshot", "none") or "none"
     screenshot_format = getattr(args, "screenshot_format", "png") or "png"
     config = _build_config(args)
-
     raw_actions = getattr(args, "actions", None)
-    actions = normalize_actions(raw_actions) if raw_actions else None
 
     if getattr(args, "clear_cache", False):
         if not config.cache_enabled:
@@ -397,7 +384,7 @@ async def _run(args: argparse.Namespace) -> int:
         screenshot=screenshot,
         screenshot_format=screenshot_format,
         output=args.output,
-        actions=actions,
+        actions=raw_actions,
         capture_xhr=capture_xhr,
     )
 

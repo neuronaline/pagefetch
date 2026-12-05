@@ -9,7 +9,7 @@ import json
 import re
 import sys
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -614,6 +614,17 @@ def process_text(content: bytes, encoding: str | None = None) -> ProcessedDocume
     return ProcessedDocument(None, text, text, {"encoding": encoding or "utf-8"}, warnings)
 
 
+DOCUMENT_PROCESSORS: dict[str, Callable[[bytes, str | None], ProcessedDocument]] = {
+    "pdf": lambda content, _enc: process_pdf(content),
+    "docx": lambda content, _enc: process_docx(content),
+    "csv": lambda content, enc: process_csv(content, encoding=enc),
+    "tsv": lambda content, enc: process_csv(content, encoding=enc, delimiter="\t"),
+    "json": lambda content, enc: process_json(content, encoding=enc),
+    "xml": lambda content, enc: process_xml(content, enc),
+    "text": lambda content, enc: process_text(content, enc),
+}
+
+
 def extract_document(
     content: bytes,
     content_type: str | None = None,
@@ -624,16 +635,5 @@ def extract_document(
     from .pipeline import detect_document_kind
 
     kind = detect_document_kind(content_type or "", content, url=url)
-    if kind == "pdf":
-        return process_pdf(content)
-    if kind == "docx":
-        return process_docx(content)
-    if kind == "csv":
-        return process_csv(content, encoding=encoding, delimiter=",")
-    if kind == "tsv":
-        return process_csv(content, encoding=encoding, delimiter="\t")
-    if kind == "json":
-        return process_json(content, encoding=encoding)
-    if kind == "xml":
-        return process_xml(content, encoding=encoding)
-    return process_text(content, encoding=encoding)
+    processor = DOCUMENT_PROCESSORS.get(kind, DOCUMENT_PROCESSORS["text"])
+    return processor(content, encoding)

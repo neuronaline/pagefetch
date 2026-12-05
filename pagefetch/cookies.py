@@ -1,4 +1,4 @@
-"""Universal stateless multi-profile cookie pool and RFC 6265 matching."""
+"""Universal stateless multi-profile cookie pool and browser cookie scoping."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def _normalize_same_site(value: Any) -> SameSitePolicy | None:
     return None
 
 
-def _parse_cookie_expiry(value: Any, *, now: float | None = None) -> float | None:
+def _parse_cookie_expiry(value: Any) -> float | None:
     if value is None or value == "":
         return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -103,20 +103,6 @@ class CookieRecord:
         object.__setattr__(self, "expires", _parse_cookie_expiry(self.expires))
 
 
-def _path_matches(request_path: str, cookie_path: str) -> bool:
-    """RFC 6265 §5.1.4 path-match algorithm."""
-    req = request_path or "/"
-    cpath = cookie_path or "/"
-    if req == cpath:
-        return True
-    if req.startswith(cpath):
-        if cpath.endswith("/"):
-            return True
-        if len(req) > len(cpath) and req[len(cpath)] == "/":
-            return True
-    return False
-
-
 def _domain_matches(host: str, cookie_domain: str, *, host_only: bool) -> bool:
     """RFC 6265 §5.1.3 domain-match algorithm."""
     if host == cookie_domain:
@@ -124,6 +110,56 @@ def _domain_matches(host: str, cookie_domain: str, *, host_only: bool) -> bool:
     if host_only or _is_ip_literal(host):
         return False
     return host.endswith("." + cookie_domain)
+
+
+def _record_from_cookie_mapping(
+    entry: Mapping[str, Any],
+    *,
+    default_secure: bool = False,
+) -> CookieRecord | None:
+    """Normalize a Playwright/solver cookie dict into a :class:`CookieRecord`."""
+    name = str(entry.get("name") or "").strip()
+    if not name:
+        return None
+    raw_domain = str(entry.get("domain") or "").strip().lower()
+    secure = default_secure if entry.get("secure") is None else bool(entry["secure"])
+    return CookieRecord(
+        name=name,
+        value=str(entry.get("value", "")),
+        domain=raw_domain or None,
+        path=str(entry.get("path") or "/"),
+        secure=secure,
+        http_only=bool(entry.get("httpOnly", entry.get("http_only", False))),
+        same_site=_normalize_same_site(entry.get("sameSite") or entry.get("same_site")),
+        expires=_parse_cookie_expiry(entry.get("expires")),
+        host_only=bool(raw_domain) and not raw_domain.startswith("."),
+    )
+
+
+def cookies_to_playwright(
+    cookies: Mapping[str, str] | Sequence[Mapping[str, Any]],
+    target_url: str,
+) -> list[dict[str, Any]]:
+    """Convert a cookie mapping or dict sequence into Playwright ``context.add_cookies`` dicts."""
+    if isinstance(cookies, (str, bytes, bytearray)):
+        return []
+    is_https = urlsplit(target_url).scheme.lower() == "https"
+    records: list[CookieRecord] = []
+    if isinstance(cookies, Mapping):
+        for name, val in cookies.items():
+            clean_name = str(name).strip()
+            if clean_name:
+                records.append(CookieRecord(name=clean_name, value=str(val), secure=is_https))
+    else:
+        for entry in cookies:
+            if not isinstance(entry, Mapping):
+                continue
+            rec = _record_from_cookie_mapping(entry, default_secure=is_https)
+            if rec is not None:
+                records.append(rec)
+    if not records:
+        return []
+    return CookieProfile.from_records(records).to_playwright_cookies(target_url)
 
 
 def _profile_digest(records: Sequence[CookieRecord], salt: int = 0) -> str:
@@ -168,60 +204,6 @@ class CookieProfile:
             domains=frozenset(sites),
             ephemeral_clearance=ephemeral_clearance,
         )
-
-    def match_for_url(
-        self,
-        url: str,
-        *,
-        initial_site: str | None = None,
-        now: float | None = None,
-    ) -> list[CookieRecord]:
-        """Return cookies applicable to *url* ordered by RFC 6265 specificity."""
-        parsed = urlsplit(url)
-        scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").lower().rstrip(".")
-        if not host:
-            return []
-        req_path = parsed.path or "/"
-        current_time = time.time() if now is None else now
-        current_site = registrable_host(url) or host
-
-        indexed_matches: list[tuple[int, int, int, CookieRecord]] = []
-        for idx, rec in enumerate(self.records):
-            if rec.expires is not None and rec.expires <= current_time:
-                continue
-            if rec.secure and scheme != "https":
-                continue
-            if rec.same_site == "Strict" and initial_site and current_site != initial_site:
-                continue
-            if rec.domain is None:
-                if initial_site and current_site != initial_site:
-                    continue
-            else:
-                if not _domain_matches(host, rec.domain, host_only=rec.host_only):
-                    continue
-            if not _path_matches(req_path, rec.path):
-                continue
-            dom_len = len(rec.domain) if rec.domain else 0
-            indexed_matches.append((-len(rec.path), -dom_len, idx, rec))
-
-        indexed_matches.sort(key=lambda item: (item[0], item[1], item[2]))
-        return [item[3] for item in indexed_matches]
-
-    def to_http_cookies(
-        self,
-        url: str,
-        *,
-        initial_site: str | None = None,
-        now: float | None = None,
-    ) -> dict[str, str]:
-        """Build a name->value cookie dict for *url* (more specific paths win)."""
-        matched = self.match_for_url(url, initial_site=initial_site, now=now)
-        result: dict[str, str] = {}
-        for rec in matched:
-            if rec.name not in result:
-                result[rec.name] = rec.value
-        return result
 
     def to_playwright_cookies(
         self,
@@ -311,7 +293,7 @@ class CookiePool:
     )
 
     def __init__(self, profiles: Iterable[CookieProfile] = ()) -> None:
-        self._profiles: list[CookieProfile] = [p for p in profiles if p.records]
+        self._profiles: list[CookieProfile] = _ensure_unique_profile_ids(profiles)
         self._lock = threading.Lock()
         self._cursor = 0
         self._sticky_by_site: dict[str, str] = {}
@@ -356,27 +338,30 @@ class CookiePool:
         if not new_profiles:
             return 0
         with self._lock:
-            offset = len(self._profiles)
-            for idx, prof in enumerate(new_profiles):
-                # Re-salt IDs on dynamic addition so identical values remain distinct slots.
-                salted = CookieProfile.from_records(prof.records, salt=offset + idx)
-                self._profiles.append(salted)
-        return len(new_profiles)
+            existing_ids = {p.id for p in self._profiles}
+            added = _ensure_unique_profile_ids(new_profiles, existing_ids=existing_ids)
+            self._profiles.extend(added)
+        return len(added)
 
     def _is_profile_eligible(self, profile: CookieProfile, url: str, site: str, now: float) -> bool:
+        scheme = urlsplit(url).scheme.lower()
         if not profile.domains:
-            # Universal unscoped profile: ensure at least one non-expired cookie exists.
-            return any(r.expires is None or r.expires > now for r in profile.records)
+            # Universal unscoped profile: ensure at least one non-expired, scheme-compatible cookie exists.
+            return any(
+                (r.expires is None or r.expires > now) and (not r.secure or scheme == "https")
+                for r in profile.records
+            )
         if site not in profile.domains:
             return False
-        if profile.match_for_url(url, initial_site=site, now=now):
-            return True
-        # Allow profiles scoped to a subdomain of the same site (e.g. www.example.com when
-        # initial URL is https://example.com before redirect).
         return any(
             (r.expires is None or r.expires > now)
-            and r.domain is not None
-            and (registrable_host(f"https://{r.domain}") or r.domain) == site
+            and (
+                (r.domain is None and (not r.secure or scheme == "https"))
+                or (
+                    r.domain is not None
+                    and (registrable_host(f"https://{r.domain}") or r.domain) == site
+                )
+            )
             for r in profile.records
         )
 
@@ -551,30 +536,14 @@ class CookiePool:
         for entry in playwright_cookies:
             if not isinstance(entry, Mapping):
                 continue
-            name = str(entry.get("name") or "").strip()
-            if not name:
+            rec = _record_from_cookie_mapping(entry)
+            if rec is None or not rec.domain:
                 continue
-            raw_domain = str(entry.get("domain") or "").strip().lower()
-            if not raw_domain:
+            cookie_site = registrable_host(f"https://{rec.domain}") or rec.domain
+            if cookie_site != site and not _domain_matches(host, rec.domain, host_only=rec.host_only):
                 continue
-            clean_domain = raw_domain.lstrip(".")
-            cookie_site = registrable_host(f"https://{clean_domain}") or clean_domain
-            if cookie_site != site and not _domain_matches(host, clean_domain, host_only=not raw_domain.startswith(".")):
+            if rec.expires is not None and rec.expires <= now_wall:
                 continue
-            exp_val = _parse_cookie_expiry(entry.get("expires"))
-            if exp_val is not None and exp_val <= now_wall:
-                continue
-            rec = CookieRecord(
-                name=name,
-                value=str(entry.get("value", "")),
-                domain=raw_domain,
-                path=str(entry.get("path") or "/"),
-                secure=bool(entry.get("secure", False)),
-                http_only=bool(entry.get("httpOnly", entry.get("http_only", False))),
-                same_site=_normalize_same_site(entry.get("sameSite") or entry.get("same_site")),
-                expires=exp_val,
-                host_only=not raw_domain.startswith("."),
-            )
             if (rec.domain, rec.path, rec.name) in excluded_keys or rec.name in excluded_unscoped:
                 continue
             records.append(rec)
@@ -730,6 +699,8 @@ class CookieSession:
         if nxt is not None:
             self.tried_ids.add(nxt.id)
             self._raw_current_id = nxt.id
+        else:
+            self._raw_current_id = None
         self.current = self._compose(nxt)
         return self.current
 
@@ -766,6 +737,44 @@ def _parse_header_line(line: str) -> list[CookieRecord]:
     return records
 
 
+def _parse_header_lines(text: str) -> list[CookieProfile]:
+    """Parse line-delimited raw ``Cookie`` header lines (1 non-comment line = 1 profile)."""
+    profiles: list[CookieProfile] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        recs = _parse_header_line(s)
+        if recs:
+            profiles.append(CookieProfile.from_records(recs))
+    return profiles
+
+
+def _ensure_unique_profile_ids(
+    profiles: Iterable[CookieProfile],
+    *,
+    existing_ids: set[str] | None = None,
+) -> list[CookieProfile]:
+    """Re-salt colliding profile IDs deterministically so identical cookie sets stay distinct."""
+    seen: set[str] = set(existing_ids) if existing_ids else set()
+    unique: list[CookieProfile] = []
+    for prof in profiles:
+        if not prof.records:
+            continue
+        candidate = prof
+        salt = 1
+        while candidate.id in seen:
+            candidate = CookieProfile.from_records(
+                prof.records,
+                salt=salt,
+                ephemeral_clearance=prof.ephemeral_clearance,
+            )
+            salt += 1
+        seen.add(candidate.id)
+        unique.append(candidate)
+    return unique
+
+
 def _looks_like_netscape_text(text: str) -> bool:
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -781,7 +790,7 @@ def _looks_like_netscape_text(text: str) -> bool:
     return False
 
 
-def _parse_netscape_text(text: str, *, salt_offset: int = 0) -> list[CookieProfile]:
+def _parse_netscape_text(text: str) -> list[CookieProfile]:
     records: list[CookieRecord] = []
     for raw_line in text.splitlines():
         stripped = raw_line.strip()
@@ -821,10 +830,10 @@ def _parse_netscape_text(text: str, *, salt_offset: int = 0) -> list[CookieProfi
                 host_only=host_only,
             )
         )
-    return [CookieProfile.from_records(records, salt=salt_offset)] if records else []
+    return [CookieProfile.from_records(records)] if records else []
 
 
-def _profiles_from_path(path: Path, *, salt_offset: int = 0) -> list[CookieProfile]:
+def _profiles_from_path(path: Path) -> list[CookieProfile]:
     expanded = path.expanduser()
     if not expanded.exists():
         raise ValueError(f"cookie path not found: {str(path)!r}")
@@ -839,18 +848,8 @@ def _profiles_from_path(path: Path, *, salt_offset: int = 0) -> list[CookieProfi
     if stripped.startswith(("{", "[")):
         raise ValueError("JSON cookie content is not supported; use Netscape cookies.txt or raw Cookie lines")
     if _looks_like_netscape_text(content):
-        return _parse_netscape_text(content, salt_offset=salt_offset)
-
-    # Line-delimited raw Cookie header profiles (1 non-comment line = 1 profile)
-    line_profiles: list[CookieProfile] = []
-    for idx, line in enumerate(content.splitlines()):
-        s = line.strip()
-        if not s or s.startswith("#"):
-            continue
-        recs = _parse_header_line(s)
-        if recs:
-            line_profiles.append(CookieProfile.from_records(recs, salt=salt_offset + idx))
-    return line_profiles
+        return _parse_netscape_text(content)
+    return _parse_header_lines(content)
 
 
 def _safe_path_exists(value: str) -> bool:
@@ -872,7 +871,7 @@ def _looks_like_explicit_filepath(value: str) -> bool:
     return False
 
 
-def _parse_single_source(source: Any, *, salt_offset: int = 0) -> list[CookieProfile]:
+def _parse_single_source(source: Any) -> list[CookieProfile]:
     if source is None:
         return []
     if isinstance(source, CookiePool):
@@ -880,9 +879,9 @@ def _parse_single_source(source: Any, *, salt_offset: int = 0) -> list[CookiePro
     if isinstance(source, CookieProfile):
         return [source] if source.records else []
     if isinstance(source, CookieRecord):
-        return [CookieProfile.from_records((source,), salt=salt_offset)]
+        return [CookieProfile.from_records((source,))]
     if isinstance(source, Path):
-        return _profiles_from_path(source, salt_offset=salt_offset)
+        return _profiles_from_path(source)
     if isinstance(source, Mapping):
         if type(source).__module__.startswith("http.cookies"):
             raise ValueError(
@@ -894,7 +893,7 @@ def _parse_single_source(source: Any, *, salt_offset: int = 0) -> list[CookiePro
             for k, v in source.items()
             if str(k).strip()
         ]
-        return [CookieProfile.from_records(recs, salt=salt_offset)] if recs else []
+        return [CookieProfile.from_records(recs)] if recs else []
     if isinstance(source, str):
         stripped = source.strip()
         if not stripped:
@@ -907,27 +906,19 @@ def _parse_single_source(source: Any, *, salt_offset: int = 0) -> list[CookiePro
         if _looks_like_explicit_filepath(stripped) or (
             "=" not in stripped and ";" not in stripped and _safe_path_exists(stripped)
         ):
-            return _profiles_from_path(Path(stripped), salt_offset=salt_offset)
+            return _profiles_from_path(Path(stripped))
         if _looks_like_netscape_text(stripped):
-            return _parse_netscape_text(stripped, salt_offset=salt_offset)
+            return _parse_netscape_text(stripped)
         if "\n" in stripped:
-            profiles: list[CookieProfile] = []
-            for idx, line in enumerate(stripped.splitlines()):
-                s = line.strip()
-                if not s or s.startswith("#"):
-                    continue
-                recs = _parse_header_line(s)
-                if recs:
-                    profiles.append(CookieProfile.from_records(recs, salt=salt_offset + idx))
-            return profiles
+            return _parse_header_lines(stripped)
         recs = _parse_header_line(stripped)
-        return [CookieProfile.from_records(recs, salt=salt_offset)] if recs else []
+        return [CookieProfile.from_records(recs)] if recs else []
     if isinstance(source, Sequence) and not isinstance(source, (bytes, bytearray)):
         items = list(source)
         if not items:
             return []
         if all(isinstance(x, CookieRecord) for x in items):
-            return [CookieProfile.from_records(items, salt=salt_offset)]
+            return [CookieProfile.from_records(items)]
 
         # Backwards compatibility: list of simple "k=v" pairs (e.g. CLI --cookie a=1 --cookie b=2)
         if all(
@@ -942,11 +933,11 @@ def _parse_single_source(source: Any, *, salt_offset: int = 0) -> list[CookiePro
             flat = [r for sub in parsed_pairs for r in sub]
             names = [r.name for r in flat]
             if len(names) == len(set(names)):
-                return [CookieProfile.from_records(flat, salt=salt_offset)] if flat else []
+                return [CookieProfile.from_records(flat)] if flat else []
 
-        profiles = []
-        for idx, item in enumerate(items):
-            profiles.extend(_parse_single_source(item, salt_offset=salt_offset + idx * 1000))
+        profiles: list[CookieProfile] = []
+        for item in items:
+            profiles.extend(_parse_single_source(item))
         return profiles
 
     raise ValueError(
@@ -957,7 +948,7 @@ def _parse_single_source(source: Any, *, salt_offset: int = 0) -> list[CookiePro
 
 def load_cookies(path: str | Path) -> CookiePool:
     """Load a :class:`CookiePool` from a Netscape ``cookies.txt`` or header list file."""
-    return CookiePool(_profiles_from_path(Path(path)))
+    return CookiePool(_ensure_unique_profile_ids(_profiles_from_path(Path(path))))
 
 
 def parse_cookie_pool(
@@ -968,7 +959,7 @@ def parse_cookie_pool(
     """Normalize any supported cookie source (and optional *cookie_file*) into a :class:`CookiePool`."""
     profiles: list[CookieProfile] = []
     if cookie_file is not None:
-        profiles.extend(_profiles_from_path(Path(cookie_file), salt_offset=0))
+        profiles.extend(_profiles_from_path(Path(cookie_file)))
     if source is not None:
-        profiles.extend(_parse_single_source(source, salt_offset=len(profiles) * 1000 + 1))
-    return CookiePool(profiles)
+        profiles.extend(_parse_single_source(source))
+    return CookiePool(_ensure_unique_profile_ids(profiles))

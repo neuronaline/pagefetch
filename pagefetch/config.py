@@ -12,20 +12,16 @@ from typing import Any, Literal
 
 from platformdirs import user_cache_path
 
+from .constants import VALID_CLEANING_LEVELS, VALID_PROXIES
 from .utils.durations import parse_duration
 
-VALID_PROXIES = frozenset({"none", "custom", "decodo", "byteful"})
 VALID_SOLVERS = frozenset({"auto", "none", "capsolver", "2captcha"})
-VALID_CLEANING_LEVELS = frozenset({"minimal", "standard", "maximum"})
 VALID_BLOCK_LEVELS = frozenset({"minimal", "balanced", "aggressive"})
 VALID_SESSION_ROTATION = frozenset({"sticky", "rotate"})
 VALID_STEALTH_LEVELS = frozenset({"off", "balanced", "max"})
 VALID_SCREENSHOT_MODES = frozenset({"none", "viewport", "full"})
 VALID_SCREENSHOT_FORMATS = frozenset({"png", "jpeg"})
 VALID_OUTPUT_FORMATS = frozenset({"markdown", "json", "html", "structure", "raw"})
-
-# Private sentinel letting callers/CLI distinguish omitted values from explicit defaults.
-_UNSET: Any = object()
 
 # Stealth presets override multiple individual options in one shot.
 # Explicit field values always take precedence over the preset defaults.
@@ -124,19 +120,47 @@ def _normalize_headers_input(headers: Any) -> dict[str, str]:
     raise ValueError("headers must be a dictionary")
 
 
-def merge_headers(*mappings: Mapping[str, str] | None) -> dict[str, str]:
-    """Merge header mappings case-insensitively (later mappings override earlier keys)."""
-    merged: dict[str, str] = {}
-    for mapping in mappings:
-        if not mapping:
-            continue
-        for k, v in mapping.items():
-            lower_k = str(k).lower()
-            for existing_k in list(merged):
-                if existing_k.lower() == lower_k:
-                    del merged[existing_k]
-            merged[str(k)] = str(v)
-    return merged
+def _validate_enum(value: Any, valid: frozenset[str], name: str) -> None:
+    if not isinstance(value, str) or value not in valid:
+        raise ValueError(f"{name} must be one of {sorted(valid)}")
+
+
+def _normalize_path_field(value: Any, name: str, *, default: Path | None = None) -> Path | None:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError(f"{name} must be a non-empty string, Path, or None")
+        return Path(value).expanduser()
+    if isinstance(value, Path):
+        return value.expanduser()
+    raise ValueError(f"{name} must be a string, Path, or None")
+
+
+def _validate_finite_float(
+    value: Any,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strict_min: bool = False,
+    error_message: str,
+) -> float:
+    if (
+        not isinstance(value, int | float)
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+    ):
+        raise ValueError(error_message)
+    num = float(value)
+    if min_value is not None and (num <= min_value if strict_min else num < min_value):
+        raise ValueError(error_message)
+    if max_value is not None and num > max_value:
+        raise ValueError(error_message)
+    return num
+
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _normalize_solver_spec(value: Any) -> str | tuple[str, ...]:
@@ -172,6 +196,8 @@ def _normalize_solver_spec(value: Any) -> str | tuple[str, ...]:
 @dataclass(slots=True, frozen=True)
 class PageFetchConfig:
     proxy: Literal["none", "custom", "decodo", "byteful"] = "none"
+    # Full proxy URL for ``proxy``; overrides the provider's ``*_PROXY_URL`` env var when set.
+    proxy_url: str | None = field(default=None, repr=False)
     cleaning_level: Literal["minimal", "standard", "maximum"] = "standard"
     concurrency: int = 4
     cache_enabled: bool = True
@@ -212,47 +238,32 @@ class PageFetchConfig:
         """Validate and normalize all configuration fields in a single pass."""
         from .cookies import parse_cookie_pool
 
-        if not isinstance(self.proxy, str) or self.proxy not in VALID_PROXIES:
-            raise ValueError(f"proxy must be one of {sorted(VALID_PROXIES)}")
-        if not isinstance(self.cleaning_level, str) or self.cleaning_level not in VALID_CLEANING_LEVELS:
-            raise ValueError(f"cleaning_level must be one of {sorted(VALID_CLEANING_LEVELS)}")
-        if not isinstance(self.stealth_level, str) or self.stealth_level not in VALID_STEALTH_LEVELS:
-            raise ValueError(f"stealth_level must be one of {sorted(VALID_STEALTH_LEVELS)}")
+        _validate_enum(self.proxy, VALID_PROXIES, "proxy")
+        if self.proxy_url is not None:
+            if not isinstance(self.proxy_url, str):
+                raise ValueError("proxy_url must be a string or None")
+            object.__setattr__(self, "proxy_url", self.proxy_url.strip() or None)
+        _validate_enum(self.cleaning_level, VALID_CLEANING_LEVELS, "cleaning_level")
+        _validate_enum(self.stealth_level, VALID_STEALTH_LEVELS, "stealth_level")
 
         # Resolve stealth-coupled options (preset defaults yield to explicit values).
         preset = _STEALTH_PRESETS[self.stealth_level]
         for attr in ("block_level", "humanize", "session_rotation", "request_pacing"):
-            val = getattr(self, attr)
-            if val is None or val is _UNSET:
+            if getattr(self, attr) is None:
                 object.__setattr__(self, attr, preset[attr])
-        if self.block_images is _UNSET or self.block_images is None:
+        if self.block_images is None:
             # Image blocking leaks Canvas/CSS fingerprints under balanced/max stealth.
             object.__setattr__(self, "block_images", self.stealth_level not in {"balanced", "max"})
 
         # Normalize headers, cache_path, cookie_file, and parse cookies once.
         object.__setattr__(self, "headers", _normalize_headers_input(self.headers))
-        if self.cache_path is None:
-            norm_cache_path = user_cache_path("pagefetch") / "cache.sqlite3"
-        elif isinstance(self.cache_path, str):
-            if not self.cache_path.strip():
-                raise ValueError("cache_path must be a non-empty string, Path, or None")
-            norm_cache_path = Path(self.cache_path).expanduser()
-        elif isinstance(self.cache_path, Path):
-            norm_cache_path = self.cache_path.expanduser()
-        else:
-            raise ValueError("cache_path must be a string, Path, or None")
+        norm_cache_path = _normalize_path_field(
+            self.cache_path,
+            "cache_path",
+            default=user_cache_path("pagefetch") / "cache.sqlite3",
+        )
         object.__setattr__(self, "cache_path", norm_cache_path)
-
-        if self.cookie_file is None:
-            norm_cookie_file = None
-        elif isinstance(self.cookie_file, str):
-            if not self.cookie_file.strip():
-                raise ValueError("cookie_file must be a non-empty string, Path, or None")
-            norm_cookie_file = Path(self.cookie_file).expanduser()
-        elif isinstance(self.cookie_file, Path):
-            norm_cookie_file = self.cookie_file.expanduser()
-        else:
-            raise ValueError("cookie_file must be a string, Path, or None")
+        norm_cookie_file = _normalize_path_field(self.cookie_file, "cookie_file")
         object.__setattr__(self, "cookie_file", norm_cookie_file)
 
         if self.cookies is None:
@@ -269,11 +280,7 @@ class PageFetchConfig:
         object.__setattr__(self, "_cookie_profiles", pool.profiles)
 
         # Normalize durations (strings like '24h', '30m', integers, or floats).
-        object.__setattr__(
-            self,
-            "cache_ttl",
-            _coerce_duration_seconds(self.cache_ttl, name="cache_ttl"),
-        )
+        object.__setattr__(self, "cache_ttl", _coerce_duration_seconds(self.cache_ttl, name="cache_ttl"))
         object.__setattr__(
             self,
             "session_duration",
@@ -298,14 +305,20 @@ class PageFetchConfig:
         object.__setattr__(
             self,
             "cookie_cooldown",
+            _coerce_duration_seconds(self.cookie_cooldown, name="cookie_cooldown", allow_float=True),
+        )
+        object.__setattr__(
+            self,
+            "solver_timeout",
             _coerce_duration_seconds(
-                self.cookie_cooldown,
-                name="cookie_cooldown",
+                self.solver_timeout,
+                name="solver_timeout",
                 allow_float=True,
+                positive_only=True,
             ),
         )
 
-        # Validate positive integer bounds.
+        # Validate integer bounds.
         for name in (
             "concurrency",
             "max_content_size",
@@ -314,32 +327,52 @@ class PageFetchConfig:
             "max_scroll_steps",
             "max_scroll_height",
         ):
-            value = getattr(self, name)
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            if not _is_positive_int(getattr(self, name)):
                 raise ValueError(f"{name} must be a positive integer")
-
-        # Validate non-negative integer bounds.
         if not isinstance(self.retries, int) or isinstance(self.retries, bool) or self.retries < 0:
             raise ValueError("retries must be a non-negative integer")
+        if self.max_solver_calls is not None and not _is_positive_int(self.max_solver_calls):
+            raise ValueError("max_solver_calls must be a positive integer or None")
 
-        # Validate positive finite float timeout.
-        if (
-            not isinstance(self.timeout, int | float)
-            or isinstance(self.timeout, bool)
-            or not math.isfinite(self.timeout)
-            or self.timeout <= 0
-        ):
-            raise ValueError("timeout must be a positive finite number")
-        object.__setattr__(self, "timeout", float(self.timeout))
-
-        if (
-            not isinstance(self.confidence_threshold, int | float)
-            or isinstance(self.confidence_threshold, bool)
-            or not math.isfinite(self.confidence_threshold)
-            or not 0 <= self.confidence_threshold <= 1
-        ):
-            raise ValueError("confidence_threshold must be between 0 and 1")
-        object.__setattr__(self, "confidence_threshold", float(self.confidence_threshold))
+        # Validate finite float ranges.
+        object.__setattr__(
+            self,
+            "timeout",
+            _validate_finite_float(
+                self.timeout,
+                min_value=0.0,
+                strict_min=True,
+                error_message="timeout must be a positive finite number",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "confidence_threshold",
+            _validate_finite_float(
+                self.confidence_threshold,
+                min_value=0.0,
+                max_value=1.0,
+                error_message="confidence_threshold must be between 0 and 1",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "request_pacing",
+            _validate_finite_float(
+                self.request_pacing,
+                min_value=0.0,
+                error_message="request_pacing must be a non-negative finite number",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "pre_check_byte_margin",
+            _validate_finite_float(
+                self.pre_check_byte_margin,
+                min_value=1.0,
+                error_message="pre_check_byte_margin must be a finite number >= 1.0",
+            ),
+        )
 
         if not all(
             isinstance(value, bool)
@@ -355,57 +388,13 @@ class PageFetchConfig:
                 "cache_enabled, block_images, humanize, expand, and raise_on_error must be booleans"
             )
 
-        if not isinstance(self.block_level, str) or self.block_level not in VALID_BLOCK_LEVELS:
-            raise ValueError(f"block_level must be one of {sorted(VALID_BLOCK_LEVELS)}")
+        _validate_enum(self.block_level, VALID_BLOCK_LEVELS, "block_level")
+        _validate_enum(self.session_rotation, VALID_SESSION_ROTATION, "session_rotation")
         if not isinstance(self.accept_language, str) or not self.accept_language.strip():
             raise ValueError("accept_language must be a non-empty string")
         object.__setattr__(self, "accept_language", self.accept_language.strip())
 
-        if (
-            not isinstance(self.session_rotation, str)
-            or self.session_rotation not in VALID_SESSION_ROTATION
-        ):
-            raise ValueError(
-                f"session_rotation must be one of {sorted(VALID_SESSION_ROTATION)}"
-            )
-        if (
-            not isinstance(self.request_pacing, int | float)
-            or isinstance(self.request_pacing, bool)
-            or not math.isfinite(self.request_pacing)
-            or self.request_pacing < 0
-        ):
-            raise ValueError("request_pacing must be a non-negative finite number")
-        object.__setattr__(self, "request_pacing", float(self.request_pacing))
-
-        if (
-            not isinstance(self.pre_check_byte_margin, int | float)
-            or isinstance(self.pre_check_byte_margin, bool)
-            or not math.isfinite(self.pre_check_byte_margin)
-            or self.pre_check_byte_margin < 1.0
-        ):
-            raise ValueError("pre_check_byte_margin must be a finite number >= 1.0")
-        object.__setattr__(
-            self,
-            "pre_check_byte_margin",
-            float(self.pre_check_byte_margin),
-        )
         object.__setattr__(self, "solver", _normalize_solver_spec(self.solver))
-        object.__setattr__(
-            self,
-            "solver_timeout",
-            _coerce_duration_seconds(
-                self.solver_timeout,
-                name="solver_timeout",
-                allow_float=True,
-                positive_only=True,
-            ),
-        )
-        if self.max_solver_calls is not None and (
-            not isinstance(self.max_solver_calls, int)
-            or isinstance(self.max_solver_calls, bool)
-            or self.max_solver_calls <= 0
-        ):
-            raise ValueError("max_solver_calls must be a positive integer or None")
         if self.custom_solver is not None and not callable(self.custom_solver):
             raise ValueError("custom_solver must be callable or None")
 
@@ -428,9 +417,8 @@ class PageFetchConfig:
             raise ValueError("YAML configuration must contain a mapping")
 
         flat: dict[str, Any] = {}
-        for section in ("cache",):
-            if section in resolved and isinstance(resolved[section], dict):
-                flat.update(resolved.pop(section))
+        if isinstance(resolved.get("cache"), dict):
+            flat.update(resolved.pop("cache"))
         flat.update(resolved)
         # YAML 1.1 parsers treat plain scalar ``off`` as boolean False.
         if flat.get("stealth_level") is False:
@@ -452,8 +440,3 @@ class PageFetchConfig:
     def from_yaml(cls, path: str | Path) -> PageFetchConfig:
         """Load configuration from a YAML file with ``${ENV_VAR}`` interpolation."""
         return cls(**cls._read_yaml_dict(path))
-
-    @classmethod
-    def build(cls, **kwargs: Any) -> PageFetchConfig:
-        """Compatibility alias constructing and normalizing :class:`PageFetchConfig` directly."""
-        return cls(**kwargs)

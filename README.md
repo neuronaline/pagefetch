@@ -124,7 +124,7 @@ PageFetch defaults to `stealth_level="balanced"` so the browser fingerprint stay
 | `session_rotation` | `"sticky"` reuses one proxy session per domain; `"rotate"` manages fresh sessions within a bounded browser pool. |
 | `request_pacing` | Per-host randomized delay ceiling in seconds (`0.5` in `"balanced"`, `0.0` = none). |
 | `accept_language` | Value sent as the `Accept-Language` header (explicit non-default values override proxy GeoIP locale). |
-| `cleaning_level` | How aggressively non-content DOM is stripped before extraction: `"minimal"` (display:none / hidden / 1×1 pixels only), `"standard"` (default — also drops cookie banners, ad slots, tracking pixels), `"maximum"` (removes layout chrome, nav, and sidebars while preserving article headers, `h1`/`h2`, tables, code blocks, and primary content). |
+| `cleaning_level` | How aggressively non-content DOM is stripped before extraction: `"minimal"` (non-substantive hidden elements, 1×1 pixels, redundant fallbacks), `"standard"` (default — also drops cookie banners, ad slots, short `aria-hidden` chrome, nav, sidebars, and site headers/footers outside main content), `"maximum"` (additionally removes explicit comment, sharing, and related/recommended blocks). |
 
 ```python
 # Balanced stealth + tab/disclosure expansion (default)
@@ -195,7 +195,7 @@ Automatic binary download on first use is disabled by default for safety, but ca
 ### `PageFetch` Client
 
 The main entry point. Use as an async context manager for automatic cleanup.
-`PageFetch(...)` exposes the 9 everyday options directly; pass a
+`PageFetch(...)` exposes the 10 everyday options directly; pass a
 `PageFetchConfig` instance for advanced tuning:
 
 ```python
@@ -211,6 +211,7 @@ client = PageFetch(
     raise_on_error=False,      # Raise PageFetchError instead of returning error result
     headers={},                # Default extra headers sent on every request
     cookies={},                # Default cookies / CookiePool source
+    solver="auto",             # "auto" | "none" | "capsolver" | "2captcha" | sequence
 )
 
 # Advanced concurrency, timeout, retry, proxy session, and browser tuning
@@ -230,9 +231,9 @@ config = PageFetchConfig(
     session_rotation="sticky", # "sticky" | "rotate" proxy session strategy
     session_duration=None,     # Optional sticky-session TTL for residential providers
     request_pacing=0.5,        # Per-host randomized delay ceiling (seconds)
-    screenshot_max_bytes=50 * 1024 * 1024,  # Max bytes for extract(screenshot=…)
+    screenshot_max_bytes=50 * 1024 * 1024,  # Max bytes for fetch(screenshot=…)
 )
-client = PageFetch(config=config)  # or PageFetch.from_config(config)
+client = PageFetch(config=config)
 
 # Or load directly from a YAML file in one shot:
 client = PageFetch.from_yaml("config.yaml")
@@ -240,28 +241,17 @@ client = PageFetch.from_yaml("config.yaml")
 
 ### Methods
 
-**`fetch(url, *, proxy=None, headers=None, cookies=None, actions=None, capture_xhr=False, expand=None, use_cache=True, cache_ttl=None, raise_on_error=None) → FetchResult`**
+**`fetch(url, *, structure=False, screenshot="none", screenshot_format="png", proxy=None, headers=None, cookies=None, actions=None, capture_xhr=False, expand=None, use_cache=True, cache_ttl=None, raise_on_error=None) → FetchResult`**
 
-Fetch a single URL through Camoufox. Keyword arguments override client-level defaults for that request. Requires an absolute `http://` or `https://` URL (the CLI also accepts bare domains like `example.com`).
+Fetch a single URL through Camoufox. Keyword arguments override client-level defaults for that request. Requires an absolute `http://` or `https://` URL (the CLI also accepts bare domains like `example.com`):
 
-**`fetch_many(urls, *, proxy=None, ..., use_cache=True, cache_ttl=None, raise_on_error=None) → list[FetchResult]`**
-
-Fetch multiple URLs concurrently. Deduplicates identical inputs, preserves original ordering, and isolates failures across URLs.
-
-**`extract(url, *, structure=True, compact_structure=False, screenshot="none", screenshot_format="png", proxy=None, headers=None, cookies=None, actions=None, capture_xhr=False, expand=None, use_cache=True, cache_ttl=None, raise_on_error=None) → FetchResult`**
-
-Fetch a page and return the rendered DOM, an optional structural summary, and/or a screenshot:
-
-- `result.html` — Fully rendered HTML.
-- `result.structure` — `PageStructure` summary ($O(N)$ extraction with verified `unique_selector`).
-- `result.screenshot` / `result.screenshot_format` — Captured screenshot bytes (`screenshot="viewport"` or `screenshot="full"`).
+- `structure=True` — Also captures `result.structure` ($O(N)$ `PageStructure` summary with verified `unique_selector`). Use `result.to_dict(include_structure=True, compact_structure=True)` or `result.json(include_structure=True, compact_structure=True)` for the compact LLM-friendly serialization view.
+- `screenshot="viewport"` / `"full"` — Captures `result.screenshot` / `result.screenshot_format` bytes (bounded by `screenshot_max_bytes`, default 50 MiB, and not cached in SQLite).
 - `result.sections` — Structured `ExpandedSection` items collected from static/expanded tabs and disclosures.
 
-Screenshots are bounded by `screenshot_max_bytes` (default 50 MiB) and are not cached in SQLite.
+**`fetch_many(urls, *, structure=False, screenshot="none", screenshot_format="png", proxy=None, ..., use_cache=True, cache_ttl=None, raise_on_error=None) → list[FetchResult]`**
 
-**`extract_many(urls, *, structure=True, compact_structure=False, screenshot="none", screenshot_format="png", ..., use_cache=True, cache_ttl=None, raise_on_error=None) → list[FetchResult]`**
-
-Extract multiple URLs concurrently. Deduplicates identical inputs, preserves original ordering, and isolates failures across URLs.
+Fetch multiple URLs concurrently. Deduplicates identical inputs, preserves original ordering, and isolates failures across URLs.
 
 **`clear_cache(*, expired_only=False) → int`**
 
@@ -273,7 +263,7 @@ Delete all cached entries (or only expired entries when `expired_only=True`) fro
 |---|---|
 | `PageFetch`, `PageFetchConfig` | Client + validated configuration |
 | `FetchResult`, `ExpandedSection`, `LinkInfo`, `ImageInfo`, `FetchErrorInfo` | Result dataclasses |
-| `CookiePool`, `CookieProfile`, `CookieRecord`, `load_cookies`, `parse_cookie_pool` | Stateless cookie-pool management & RFC 6265 matching |
+| `CookiePool`, `CookieProfile`, `CookieRecord`, `load_cookies`, `parse_cookie_pool` | Stateless cookie-pool management & browser cookie scoping |
 | `PageStructure`, `StructureNode`, `StylesheetInfo`, `InlineStylesheet`, `ScriptInfo`, `InlineScript` | Page-structure summary types |
 | `StructureLimits`, `extract_structure`, `extract_document` | Lower-level DOM structure & non-HTML extraction engines |
 | `PageAction`, `ActionResult`, `CapturedXHR`, `parse_action`, `normalize_actions` | In-page browser interaction & XHR capture models |
@@ -413,8 +403,8 @@ pagefetch https://example.com --debug
 | `--action ACTION` | `actions` (repeatable interaction spec) |
 | `--capture-xhr [PATTERN]` | `capture_xhr` |
 | `--include-html` | `FetchResult.json(include_html=…)` |
-| `--screenshot {none,viewport,full}` | `PageFetch.extract(screenshot=…)` |
-| `--screenshot-format {png,jpeg}` | `PageFetch.extract(screenshot_format=…)` |
+| `--screenshot {none,viewport,full}` | `PageFetch.fetch(screenshot=…)` |
+| `--screenshot-format {png,jpeg}` | `PageFetch.fetch(screenshot_format=…)` |
 | `--format {markdown,json,html,structure,raw}` | Output format renderer |
 | `-o PATH` / `--output PATH` | Write output to a file |
 | `-c PATH` / `--config PATH` | Load configuration from YAML file |
@@ -506,6 +496,7 @@ Non-HTML content is captured directly from inline browser responses or native at
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `proxy` | `str` | `"none"` | Proxy provider: `"none"`, `"custom"` (any HTTP/HTTPS/SOCKS5/SOCKS5H), `"decodo"`, or `"byteful"` |
+| `proxy_url` | `str \| None` | `None` | Optional full proxy URL for `proxy`; overrides the provider's `*_PROXY_URL` env var when set |
 | `cleaning_level` | `str` | `"standard"` | DOM cleaning level: `"minimal"`, `"standard"`, or `"maximum"` |
 | `concurrency` | `int` | `4` | Maximum concurrent browser contexts |
 | `cache_enabled` | `bool` | `True` | Enable SQLite disk cache |

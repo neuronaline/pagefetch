@@ -10,13 +10,54 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from ..cookies import cookies_to_playwright
 from ..fetching.readiness import PageMetrics, in_page_metrics, wait_for_stability
 from ..processing.challenges import detect_challenge_provider
 from ..processing.detector import analyze_html
-from ..utils.urls import registrable_host
 from .models import ChallengeContext, ChallengeKind, SolverSolution
 
 _LOGGER = logging.getLogger("pagefetch.solver.bridge")
+
+_JS_RESOLVE_GLOBAL_FN = r"""    const resolveGlobalFn = (name) => {
+        if (typeof name !== "string" || !name) return null;
+        let cur = window;
+        for (const part of name.split(".")) {
+            if (cur == null) return null;
+            cur = cur[part];
+        }
+        return typeof cur === "function" ? cur : null;
+    };"""
+
+_JS_FORM_HELPERS = r"""    const findEnclosingForm = (spy) => {
+        const fieldEl = document.querySelector(
+            'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], ' +
+            'textarea[name="g-recaptcha-response"], [name="h-captcha-response"]'
+        );
+        return (
+            (spy && spy.container && spy.container.closest ? spy.container.closest("form") : null) ||
+            (fieldEl && fieldEl.closest ? fieldEl.closest("form") : null) ||
+            document.querySelector("form#challenge-form, form[action*='validateCaptcha' i]")
+        );
+    };
+
+    const submitForm = (form) => {
+        if (!form) return false;
+        try {
+            if (typeof form.requestSubmit === "function") {
+                try {
+                    form.requestSubmit();
+                    return true;
+                } catch (_err) {
+                    form.submit();
+                    return true;
+                }
+            }
+            form.submit();
+            return true;
+        } catch (_e) {
+            return false;
+        }
+    };"""
 
 # Injected before navigation only when a solver chain is active.
 # Uses non-enumerable Symbol storage and lazy method traps so two-stage library
@@ -28,15 +69,7 @@ PASSIVE_CHALLENGE_SPY_JS = r"""
     const WRAPPED_SYM = Symbol.for("__pf_wrapped_v1");
     if (window[SPY_SYM]) return;
 
-    const resolveGlobalFn = (name) => {
-        if (typeof name !== "string" || !name) return null;
-        let cur = window;
-        for (const part of name.split(".")) {
-            if (cur == null) return null;
-            cur = cur[part];
-        }
-        return typeof cur === "function" ? cur : null;
-    };
+__RESOLVE_GLOBAL_FN__
 
     const state = {
         captured: null,
@@ -263,7 +296,7 @@ PASSIVE_CHALLENGE_SPY_JS = r"""
     installTrap("grecaptcha", wrapGrecaptchaRoot);
     installTrap("hcaptcha", wrapHcaptcha);
 })();
-"""
+""".replace("__RESOLVE_GLOBAL_FN__", _JS_RESOLVE_GLOBAL_FN)
 
 _JS_DOM_PROBE = """
 () => {
@@ -314,34 +347,9 @@ _JS_DOM_PROBE = """
 
 _JS_INJECT_TOKEN = r"""
 ({ token, callbackName }) => {
-    const resolveGlobalFn = (name) => {
-        if (typeof name !== "string" || !name) return null;
-        let cur = window;
-        for (const part of name.split(".")) {
-            if (cur == null) return null;
-            cur = cur[part];
-        }
-        return typeof cur === "function" ? cur : null;
-    };
+__RESOLVE_GLOBAL_FN__
 
-    const submitForm = (form) => {
-        if (!form) return false;
-        try {
-            if (typeof form.requestSubmit === "function") {
-                try {
-                    form.requestSubmit();
-                    return true;
-                } catch (_err) {
-                    form.submit();
-                    return true;
-                }
-            }
-            form.submit();
-            return true;
-        } catch (_e) {
-            return false;
-        }
-    };
+__FORM_HELPERS__
 
     let injected = 0;
     const setField = (el) => {
@@ -414,14 +422,7 @@ _JS_INJECT_TOKEN = r"""
         }
     }
 
-    const fieldEl = document.querySelector(
-        'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], ' +
-        'textarea[name="g-recaptcha-response"], [name="h-captcha-response"]'
-    );
-    const enclosingForm =
-        (spy && spy.container && spy.container.closest ? spy.container.closest("form") : null) ||
-        (fieldEl && fieldEl.closest ? fieldEl.closest("form") : null) ||
-        document.querySelector("form#challenge-form, form[action*='validateCaptcha' i]");
+    const enclosingForm = findEnclosingForm(spy);
 
     // If no callback ran, submit immediately instead of waiting for a second evaluation.
     let formSubmitted = false;
@@ -436,37 +437,15 @@ _JS_INJECT_TOKEN = r"""
         hasForm: Boolean(enclosingForm),
     };
 }
-"""
+""".replace("__RESOLVE_GLOBAL_FN__", _JS_RESOLVE_GLOBAL_FN).replace("__FORM_HELPERS__", _JS_FORM_HELPERS)
 
 _JS_SUBMIT_CHALLENGE_FORM = r"""
 () => {
+__FORM_HELPERS__
     const spy = window[Symbol.for("__pf_chl_spy_v1")];
-    const fieldEl = document.querySelector(
-        'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], ' +
-        'textarea[name="g-recaptcha-response"], [name="h-captcha-response"]'
-    );
-    const enclosingForm =
-        (spy && spy.container && spy.container.closest ? spy.container.closest("form") : null) ||
-        (fieldEl && fieldEl.closest ? fieldEl.closest("form") : null) ||
-        document.querySelector("form#challenge-form, form[action*='validateCaptcha' i]");
-    if (!enclosingForm) return false;
-    try {
-        if (typeof enclosingForm.requestSubmit === "function") {
-            try {
-                enclosingForm.requestSubmit();
-                return true;
-            } catch (_err) {
-                enclosingForm.submit();
-                return true;
-            }
-        }
-        enclosingForm.submit();
-        return true;
-    } catch (_e) {
-        return false;
-    }
+    return submitForm(findEnclosingForm(spy));
 }
-"""
+""".replace("__FORM_HELPERS__", _JS_FORM_HELPERS)
 
 _RECAPTCHA_EXEC_RE = re.compile(
     r"grecaptcha(?:\.(enterprise))?\.execute\(\s*['\"]([A-Za-z0-9_-]{20,})['\"]"
@@ -512,6 +491,210 @@ async def _eval_main_world(page: Any, script: str, *args: Any) -> Any:
         raise
 
 
+def _build_turnstile_context(
+    sitekey: str,
+    *,
+    url: str,
+    html: str,
+    dom_ts: Mapping[str, Any],
+    spy: Mapping[str, Any] | None,
+    user_agent: str | None,
+    proxy_url: str | None,
+) -> ChallengeContext:
+    cdata_m = _CF_OPT_DATA_RE.search(html or "")
+    pagedata_m = _CF_OPT_PAGEDATA_RE.search(html or "")
+    src = spy or {}
+    return ChallengeContext(
+        kind="turnstile",
+        url=url,
+        sitekey=str(sitekey),
+        action=src.get("action") or dom_ts.get("action"),
+        is_invisible=bool(src.get("isInvisible")),
+        is_enterprise=False,
+        cdata=src.get("cdata") or dom_ts.get("cdata") or (cdata_m.group(1) if cdata_m else None),
+        pagedata=src.get("pagedata") or (pagedata_m.group(1) if pagedata_m else None),
+        user_agent=user_agent,
+        proxy_url=proxy_url,
+        callback_name=src.get("callbackName") or dom_ts.get("callback"),
+    )
+
+
+def _build_hcaptcha_context(
+    sitekey: str,
+    *,
+    url: str,
+    dom_hc: Mapping[str, Any],
+    spy: Mapping[str, Any] | None,
+    user_agent: str | None,
+    proxy_url: str | None,
+) -> ChallengeContext:
+    src = spy or {}
+    return ChallengeContext(
+        kind="hcaptcha",
+        url=url,
+        sitekey=str(sitekey),
+        is_invisible=bool(src.get("isInvisible"))
+        or str(dom_hc.get("size") or "").lower() == "invisible",
+        enterprise_payload=src.get("enterprisePayload"),
+        user_agent=user_agent,
+        proxy_url=proxy_url,
+        callback_name=src.get("callbackName") or dom_hc.get("callback"),
+    )
+
+
+def _build_recaptcha_context(
+    kind: ChallengeKind,
+    sitekey: str,
+    *,
+    url: str,
+    dom_rc: Mapping[str, Any],
+    spy: Mapping[str, Any] | None,
+    api_domain: str | None,
+    user_agent: str | None,
+    proxy_url: str | None,
+    action: str | None = None,
+    is_invisible: bool = False,
+    is_enterprise: bool = False,
+    enterprise_payload: dict[str, Any] | None = None,
+) -> ChallengeContext:
+    src = spy or {}
+    payload = (
+        enterprise_payload
+        if enterprise_payload is not None
+        else (
+            src.get("enterprisePayload")
+            or ({"s": dom_rc["s"]} if dom_rc.get("s") else None)
+        )
+    )
+    return ChallengeContext(
+        kind=kind,
+        url=url,
+        sitekey=str(sitekey),
+        action=action if action is not None else (src.get("action") or dom_rc.get("action")),
+        is_invisible=bool(src.get("isInvisible")) or is_invisible,
+        is_enterprise=bool(src.get("isEnterprise")) or is_enterprise,
+        api_domain=api_domain,
+        enterprise_payload=payload,
+        user_agent=user_agent,
+        proxy_url=proxy_url,
+        callback_name=src.get("callbackName") or dom_rc.get("callback"),
+    )
+
+
+def _find_turnstile_sitekey(dom_ts: Mapping[str, Any], iframes: Sequence[str]) -> str | None:
+    if dom_ts.get("sitekey"):
+        return str(dom_ts["sitekey"])
+    for src in iframes:
+        if "challenges.cloudflare.com" not in src:
+            continue
+        sitekey = _extract_param_from_url(src, "sitekey")
+        if sitekey:
+            return sitekey
+        match = _CF_SITEKEY_PATH_RE.search(src)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _find_hcaptcha_sitekey(dom_hc: Mapping[str, Any], iframes: Sequence[str]) -> str | None:
+    if dom_hc.get("sitekey"):
+        return str(dom_hc["sitekey"])
+    for src in iframes:
+        if "hcaptcha.com" in src:
+            sitekey = _extract_param_from_url(src, "sitekey")
+            if sitekey:
+                return sitekey
+    return None
+
+
+def _extract_recaptcha_fallback(
+    html: str,
+    dom_rc: Mapping[str, Any],
+    iframes: Sequence[str],
+    scripts: Sequence[str],
+    *,
+    url: str,
+    api_domain: str | None,
+    user_agent: str | None,
+    proxy_url: str | None,
+) -> ChallengeContext | None:
+    sitekey: str | None = dom_rc.get("sitekey")
+    enterprise = False
+    invisible = str(dom_rc.get("size") or "").lower() == "invisible"
+    is_v3 = False
+    action: str | None = dom_rc.get("action")
+    s_token: str | None = dom_rc.get("s")
+    has_v2_widget = bool(sitekey)
+
+    for src in iframes:
+        low_src = src.lower()
+        if "recaptcha" not in low_src:
+            continue
+        if "/enterprise/" in low_src:
+            enterprise = True
+        qs = parse_qs(urlsplit(src).query)
+        size_val = qs.get("size", [""])[0].lower()
+        if not sitekey and qs.get("k"):
+            sitekey = qs["k"][0]
+            if size_val != "invisible":
+                has_v2_widget = True
+        if not s_token and qs.get("s"):
+            s_token = qs["s"][0]
+        if not action and qs.get("sa"):
+            action = qs["sa"][0]
+        if size_val == "invisible":
+            invisible = True
+
+    for src in scripts:
+        low_src = src.lower()
+        if "recaptcha" not in low_src:
+            continue
+        if "enterprise.js" in low_src:
+            enterprise = True
+        render_val = (parse_qs(urlsplit(src).query).get("render") or [""])[0]
+        if render_val and render_val.lower() != "explicit" and not sitekey:
+            sitekey = render_val
+            is_v3 = True
+            invisible = True
+
+    exec_match = _RECAPTCHA_EXEC_RE.search(html or "")
+    if exec_match:
+        exec_key = exec_match.group(2)
+        if exec_match.group(1):
+            enterprise = True
+        if not sitekey:
+            sitekey = exec_key
+        if not has_v2_widget and sitekey == exec_key:
+            is_v3 = True
+            invisible = True
+        opts_blob = exec_match.group(3) or ""
+        if not action and (act_m := _RECAPTCHA_ACTION_RE.search(opts_blob)):
+            action = act_m.group(1)
+        if not s_token and (s_m := _RECAPTCHA_S_RE.search(opts_blob)):
+            s_token = s_m.group(1)
+
+    if not sitekey:
+        return None
+    if is_v3:
+        rc_kind: ChallengeKind = "recaptcha_v3_enterprise" if enterprise else "recaptcha_v3"
+    else:
+        rc_kind = "recaptcha_v2_enterprise" if enterprise else "recaptcha_v2"
+    return _build_recaptcha_context(
+        rc_kind,
+        sitekey,
+        url=url,
+        dom_rc=dom_rc,
+        spy=None,
+        api_domain=api_domain,
+        user_agent=user_agent,
+        proxy_url=proxy_url,
+        action=action,
+        is_invisible=invisible,
+        is_enterprise=enterprise,
+        enterprise_payload={"s": s_token} if s_token else None,
+    )
+
+
 async def extract_challenge_context(
     page: Any,
     html: str,
@@ -542,171 +725,68 @@ async def extract_challenge_context(
     spy = probe.get("spy")
     if isinstance(spy, dict) and spy.get("kind") and spy.get("sitekey"):
         kind: ChallengeKind = spy["kind"]
+        sitekey = str(spy["sitekey"])
         if kind == "turnstile":
-            cdata_m = _CF_OPT_DATA_RE.search(html or "")
-            pagedata_m = _CF_OPT_PAGEDATA_RE.search(html or "")
-            return ChallengeContext(
-                kind=kind,
+            return _build_turnstile_context(
+                sitekey,
                 url=page_url,
-                sitekey=str(spy["sitekey"]),
-                action=spy.get("action") or dom_ts.get("action"),
-                is_invisible=bool(spy.get("isInvisible")),
-                is_enterprise=False,
-                cdata=spy.get("cdata") or dom_ts.get("cdata") or (cdata_m.group(1) if cdata_m else None),
-                pagedata=spy.get("pagedata") or (pagedata_m.group(1) if pagedata_m else None),
+                html=html,
+                dom_ts=dom_ts,
+                spy=spy,
                 user_agent=user_agent,
                 proxy_url=proxy_url,
-                callback_name=spy.get("callbackName") or dom_ts.get("callback"),
             )
         if kind == "hcaptcha":
-            return ChallengeContext(
-                kind=kind,
+            return _build_hcaptcha_context(
+                sitekey,
                 url=page_url,
-                sitekey=str(spy["sitekey"]),
-                is_invisible=bool(spy.get("isInvisible"))
-                or str(dom_hc.get("size") or "").lower() == "invisible",
-                enterprise_payload=spy.get("enterprisePayload"),
+                dom_hc=dom_hc,
+                spy=spy,
                 user_agent=user_agent,
                 proxy_url=proxy_url,
-                callback_name=spy.get("callbackName") or dom_hc.get("callback"),
             )
-        return ChallengeContext(
-            kind=kind,
+        return _build_recaptcha_context(
+            kind,
+            sitekey,
             url=page_url,
-            sitekey=str(spy["sitekey"]),
-            action=spy.get("action") or dom_rc.get("action"),
-            is_invisible=bool(spy.get("isInvisible")),
-            is_enterprise=bool(spy.get("isEnterprise")),
+            dom_rc=dom_rc,
+            spy=spy,
             api_domain=api_domain,
-            enterprise_payload=spy.get("enterprisePayload")
-            or ({"s": dom_rc["s"]} if dom_rc.get("s") else None),
             user_agent=user_agent,
             proxy_url=proxy_url,
-            callback_name=spy.get("callbackName") or dom_rc.get("callback"),
         )
 
-    # Fallback 1: Turnstile DOM / iframe / _cf_chl_opt markers
-    ts_sitekey = dom_ts.get("sitekey")
-    if not ts_sitekey:
-        for src in iframes:
-            if "challenges.cloudflare.com" in src:
-                ts_sitekey = _extract_param_from_url(src, "sitekey")
-                if ts_sitekey:
-                    break
-                m = _CF_SITEKEY_PATH_RE.search(src)
-                if m:
-                    ts_sitekey = m.group(1)
-                    break
-    if ts_sitekey:
-        cdata_m = _CF_OPT_DATA_RE.search(html or "")
-        pagedata_m = _CF_OPT_PAGEDATA_RE.search(html or "")
-        return ChallengeContext(
-            kind="turnstile",
+    if ts_sitekey := _find_turnstile_sitekey(dom_ts, iframes):
+        return _build_turnstile_context(
+            ts_sitekey,
             url=page_url,
-            sitekey=str(ts_sitekey),
-            action=dom_ts.get("action"),
-            cdata=dom_ts.get("cdata") or (cdata_m.group(1) if cdata_m else None),
-            pagedata=pagedata_m.group(1) if pagedata_m else None,
+            html=html,
+            dom_ts=dom_ts,
+            spy=None,
             user_agent=user_agent,
             proxy_url=proxy_url,
-            callback_name=dom_ts.get("callback"),
         )
-
-    # Fallback 2: hCaptcha DOM / iframe (sitekey typically lives in URL fragment)
-    hc_sitekey = dom_hc.get("sitekey")
-    if not hc_sitekey:
-        for src in iframes:
-            if "hcaptcha.com" in src:
-                hc_sitekey = _extract_param_from_url(src, "sitekey")
-                if hc_sitekey:
-                    break
-    if hc_sitekey:
-        return ChallengeContext(
-            kind="hcaptcha",
+    if hc_sitekey := _find_hcaptcha_sitekey(dom_hc, iframes):
+        return _build_hcaptcha_context(
+            hc_sitekey,
             url=page_url,
-            sitekey=str(hc_sitekey),
-            is_invisible=str(dom_hc.get("size") or "").lower() == "invisible",
+            dom_hc=dom_hc,
+            spy=None,
             user_agent=user_agent,
             proxy_url=proxy_url,
-            callback_name=dom_hc.get("callback"),
         )
-
-    # Fallback 3: reCAPTCHA DOM / iframe / script tags / inline execute()
-    rc_sitekey: str | None = dom_rc.get("sitekey")
-    rc_enterprise = False
-    rc_invisible = str(dom_rc.get("size") or "").lower() == "invisible"
-    rc_v3 = False
-    rc_action: str | None = dom_rc.get("action")
-    rc_s: str | None = dom_rc.get("s")
-    has_v2_widget = bool(rc_sitekey)
-
-    for src in iframes:
-        low_src = src.lower()
-        if "recaptcha" in low_src:
-            if "/enterprise/" in low_src:
-                rc_enterprise = True
-            qs = parse_qs(urlsplit(src).query)
-            if not rc_sitekey and qs.get("k"):
-                rc_sitekey = qs["k"][0]
-                if qs.get("size", [""])[0].lower() != "invisible":
-                    has_v2_widget = True
-            if not rc_s and qs.get("s"):
-                rc_s = qs["s"][0]
-            if not rc_action and qs.get("sa"):
-                rc_action = qs["sa"][0]
-            if qs.get("size", [""])[0].lower() == "invisible":
-                rc_invisible = True
-
-    for src in scripts:
-        low_src = src.lower()
-        if "recaptcha" in low_src:
-            if "enterprise.js" in low_src:
-                rc_enterprise = True
-            qs = parse_qs(urlsplit(src).query)
-            render_val = (qs.get("render") or [""])[0]
-            if render_val and render_val.lower() != "explicit" and not rc_sitekey:
-                rc_sitekey = render_val
-                rc_v3 = True
-                rc_invisible = True
-
-    exec_match = _RECAPTCHA_EXEC_RE.search(html or "")
-    if exec_match:
-        exec_key = exec_match.group(2)
-        if exec_match.group(1):
-            rc_enterprise = True
-        if not rc_sitekey:
-            rc_sitekey = exec_key
-        if not has_v2_widget and (rc_sitekey == exec_key):
-            rc_v3 = True
-            rc_invisible = True
-        opts_blob = exec_match.group(3) or ""
-        if not rc_action:
-            act_m = _RECAPTCHA_ACTION_RE.search(opts_blob)
-            if act_m:
-                rc_action = act_m.group(1)
-        if not rc_s:
-            s_m = _RECAPTCHA_S_RE.search(opts_blob)
-            if s_m:
-                rc_s = s_m.group(1)
-
-    if rc_sitekey:
-        if rc_v3:
-            rc_kind: ChallengeKind = "recaptcha_v3_enterprise" if rc_enterprise else "recaptcha_v3"
-        else:
-            rc_kind = "recaptcha_v2_enterprise" if rc_enterprise else "recaptcha_v2"
-        return ChallengeContext(
-            kind=rc_kind,
-            url=page_url,
-            sitekey=rc_sitekey,
-            action=rc_action,
-            is_invisible=rc_invisible,
-            is_enterprise=rc_enterprise,
-            api_domain=api_domain,
-            enterprise_payload={"s": rc_s} if rc_s else None,
-            user_agent=user_agent,
-            proxy_url=proxy_url,
-            callback_name=dom_rc.get("callback"),
-        )
+    rc_ctx = _extract_recaptcha_fallback(
+        html,
+        dom_rc,
+        iframes,
+        scripts,
+        url=page_url,
+        api_domain=api_domain,
+        user_agent=user_agent,
+        proxy_url=proxy_url,
+    )
+    if rc_ctx is not None:
+        return rc_ctx
 
     provider = detect_challenge_provider(html, headers, status_code=status_code)
     if provider == "cloudflare":
@@ -729,66 +809,25 @@ async def extract_challenge_context(
     return None
 
 
-def _normalize_cookies_for_playwright(
-    cookies: dict[str, str] | Sequence[Mapping[str, Any]],
-    target_url: str,
-) -> list[dict[str, Any]]:
-    """Convert provider cookie dict/list into Playwright ``context.add_cookies`` dicts."""
-    parsed = urlsplit(target_url)
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host:
-        return []
-    is_https = parsed.scheme.lower() == "https"
-    site = registrable_host(target_url) or host
-    is_local_or_ip = (
-        host in {"localhost", "localhost.localdomain"}
-        or "." not in site
-        or host.replace(".", "").isdigit()
-        or ":" in host
-    )
-    out: list[dict[str, Any]] = []
-
-    if isinstance(cookies, Mapping):
-        for name, val in cookies.items():
-            clean_name = str(name).strip()
-            if not clean_name:
-                continue
-            item: dict[str, Any] = {"name": clean_name, "value": str(val)}
-            if is_local_or_ip:
-                item["url"] = f"{parsed.scheme}://{parsed.netloc}/"
-            else:
-                item["domain"] = f".{site}"
-                item["path"] = "/"
-                if is_https:
-                    item["secure"] = True
-            out.append(item)
-        return out
-
-    for entry in cookies:
-        if not isinstance(entry, Mapping):
-            continue
-        name = str(entry.get("name") or "").strip()
-        if not name:
-            continue
-        pw_cookie: dict[str, Any] = {
-            "name": name,
-            "value": str(entry.get("value", "")),
-            "path": str(entry.get("path") or "/"),
-            "domain": str(entry.get("domain") or host),
-        }
-        if "httpOnly" in entry:
-            pw_cookie["httpOnly"] = bool(entry["httpOnly"])
-        elif "http_only" in entry:
-            pw_cookie["httpOnly"] = bool(entry["http_only"])
-        if "secure" in entry:
-            pw_cookie["secure"] = bool(entry["secure"])
-        elif is_https:
-            pw_cookie["secure"] = True
-        expires = entry.get("expires")
-        if isinstance(expires, int | float) and expires > 0:
-            pw_cookie["expires"] = float(expires)
-        out.append(pw_cookie)
-    return out
+async def _is_page_cleared(
+    page: Any,
+    probe: PageMetrics,
+    *,
+    on_content_error: bool = False,
+) -> bool:
+    """Return True when the page has cleared its challenge gate."""
+    if probe["challenge"]:
+        return False
+    if probe["text"] >= 600 or probe["main_text"] >= 600:
+        return True
+    if probe["text"] <= 0 and probe["main_text"] <= 0:
+        return False
+    # Low-text pages may still hold passive CAPTCHA widgets (.g-recaptcha /
+    # .h-captcha) excluded from ACTIVE_CHALLENGE_SELECTORS; verify via HTML.
+    try:
+        return not analyze_html(await page.content()).challenge
+    except Exception:
+        return on_content_error
 
 
 async def _wait_for_clearance(
@@ -807,15 +846,8 @@ async def _wait_for_clearance(
             if probe["text"] >= 600 or probe["main_text"] >= 600:
                 break
             active_reqs = active_fn()[0] if callable(active_fn) else 0
-            if (probe["text"] > 0 or probe["main_text"] > 0) and active_reqs == 0:
-                # Low-text pages may still hold passive CAPTCHA widgets (.g-recaptcha /
-                # .h-captcha) excluded from ACTIVE_CHALLENGE_SELECTORS; verify via HTML.
-                try:
-                    content = await page.content()
-                    if not analyze_html(content).challenge:
-                        break
-                except Exception:
-                    pass
+            if active_reqs == 0 and await _is_page_cleared(page, probe):
+                break
         await asyncio.sleep(0.35)
         probe = await in_page_metrics(page)
 
@@ -826,18 +858,7 @@ async def _wait_for_clearance(
             stable_rounds=2,
             network_activity=active_fn if callable(active_fn) else None,
         )
-    final_probe = await in_page_metrics(page)
-    if final_probe["challenge"]:
-        return False
-    if final_probe["text"] >= 600 or final_probe["main_text"] >= 600:
-        return True
-    if final_probe["text"] <= 0 and final_probe["main_text"] <= 0:
-        return False
-    try:
-        content = await page.content()
-        return not analyze_html(content).challenge
-    except Exception:
-        return False
+    return await _is_page_cleared(page, await in_page_metrics(page))
 
 
 async def inject_solution_and_verify(
@@ -851,7 +872,7 @@ async def inject_solution_and_verify(
 ) -> bool:
     """Apply a solver token or cookies to the live page and verify challenge clearance."""
     if solution.cookies:
-        pw_cookies = _normalize_cookies_for_playwright(solution.cookies, challenge.url)
+        pw_cookies = cookies_to_playwright(solution.cookies, challenge.url)
         if not pw_cookies:
             return False
         try:
@@ -904,17 +925,7 @@ async def inject_solution_and_verify(
                 break
             await asyncio.sleep(0.25)
 
-        still_gated = True
-        mid_probe = await in_page_metrics(page)
-        if not mid_probe["challenge"] and (mid_probe["text"] > 0 or mid_probe["main_text"] > 0):
-            if mid_probe["text"] >= 600 or mid_probe["main_text"] >= 600:
-                still_gated = False
-            else:
-                try:
-                    still_gated = analyze_html(await page.content()).challenge
-                except Exception:
-                    still_gated = False
-        if still_gated:
+        if not await _is_page_cleared(page, await in_page_metrics(page), on_content_error=True):
             try:
                 await _eval_main_world(page, _JS_SUBMIT_CHALLENGE_FORM)
             except Exception:

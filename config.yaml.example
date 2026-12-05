@@ -89,6 +89,9 @@ accept_language: "en-US,en;q=0.5"
 #   BYTEFUL_PROXY_URL=https://user:pass@residential.byteful.com:8000
 proxy: none
 
+# Optional full proxy URL for the provider above; overrides its env var.
+# proxy_url: "http://user:pass@residential.byteful.com:8000"
+
 # Session rotation for residential (``decodo``, ``byteful``) providers.
 #   sticky — same exit IP per domain (default)
 #   rotate — new exit IP per request

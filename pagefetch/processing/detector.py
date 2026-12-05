@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from bs4 import BeautifulSoup, Comment, Doctype, NavigableString, Tag
@@ -13,11 +14,13 @@ from .challenges import (
     CHALLENGE_DOM_TOKENS as CHALLENGE_DOM_PATTERNS,
     STRONG_CHALLENGE_PHRASES as STRONG_CHALLENGE_PATTERNS,
     WEAK_CHALLENGE_PHRASES as WEAK_CHALLENGE_PATTERNS,
-    detect_challenge_provider as detect_challenge_provider,
+    has_waf_challenge_header,
 )
 from .cleaner import (
-    _HIDDEN_STYLE_RE,
+    EXPLICIT_JS_PHRASES as JS_PATTERNS,
+    is_hidden_tag,
     is_js_notice_text,
+    is_short_aria_hidden_chrome,
     is_substantive_hidden_content,
     is_substantive_template,
 )
@@ -33,12 +36,6 @@ _BARE_DOMAIN_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-JS_PATTERNS = (
-    "enable javascript",
-    "javascript is required",
-    "you need to enable javascript",
-    "please turn on javascript",
-)
 FRAMEWORK_PATTERNS = (
     "__next_data__",
     "__nuxt__",
@@ -70,22 +67,41 @@ class ConfidenceReport:
     javascript_shell: bool = False
 
 
-def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceReport:
-    """Estimate document completeness from several positive and negative signals.
+@dataclass(slots=True)
+class _StructuralSignals:
+    paragraphs: list[Tag]
+    headings: list[Tag]
+    semantic: list[Tag]
+    structured: list[Tag]
+    nav_text: str
+    main_text: str
 
-    When *soup* is provided it is used directly instead of re-parsing *html*,
-    saving one full BeautifulSoup parse on paths that already have a tree.
-    """
-    if not html or not html.strip():
-        return ConfidenceReport(0.0, ("empty document",), javascript_shell=True)
-    if soup is None:
-        soup = BeautifulSoup(html, "lxml")
-    title = soup.title.get_text(" ", strip=True) if soup.title else ""
 
-    # Inspect noise tags without mutating the caller's tree. The same soup is
-    # reused by metadata extraction, where JSON-LD script nodes are meaningful.
-    noise_tags = soup(["script", "style", "template", "noscript"])
-    script_size = sum(len(str(tag)) for tag in noise_tags if tag.name == "script")
+def apply_waf_header_downgrade(
+    report: ConfidenceReport,
+    headers: Mapping[str, str] | None,
+    *,
+    status_code: int | None,
+    threshold: float,
+) -> ConfidenceReport:
+    """Downgrade low-confidence HTML reports when response headers signal a WAF challenge."""
+    if (
+        not report.challenge
+        and report.score < threshold
+        and has_waf_challenge_header(headers, status_code=status_code)
+    ):
+        return ConfidenceReport(
+            score=min(report.score, 0.08),
+            reasons=tuple(
+                dict.fromkeys((*report.reasons, "challenge or anti-bot page detected"))
+            ),
+            challenge=True,
+            javascript_shell=report.javascript_shell,
+        )
+    return report
+
+
+def _is_body_hidden_by_css(soup: BeautifulSoup, noise_tags: list[Tag]) -> bool:
     style_css = " ".join(
         tag.get_text(" ", strip=True) for tag in noise_tags if tag.name == "style"
     )
@@ -95,35 +111,30 @@ def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceR
         if isinstance(body_tag, Tag) and body_tag.attrs
         else ""
     )
-    body_hidden_by_css = bool(
+    return bool(
         _BODY_HIDDEN_CSS_RE.search(style_css)
         and "visibility:visible" not in body_inline_style
         and "display:block" not in body_inline_style
     )
+
+
+def _collect_hidden_ids(soup: BeautifulSoup) -> set[int]:
+    """Identify hidden non-substantive elements and short aria-hidden chrome by object id."""
     hidden_ids: set[int] = set()
     for tag in soup.find_all(True):
         if not isinstance(tag, Tag) or tag.attrs is None:
             continue
-        style_attr = str(tag.get("style", "")).lower()
-        if tag.has_attr("hidden") or bool(_HIDDEN_STYLE_RE.search(style_attr)):
+        if is_hidden_tag(tag):
             if not is_substantive_hidden_content(tag):
                 hidden_ids.add(id(tag))
-        elif (
-            str(tag.get("aria-hidden", "")).lower() == "true"
-            and tag.name not in {"html", "body", "main", "article"}
-            and tag.find(["main", "article"]) is None
-            # Mirror clean_html(): modal libraries mark whole app roots
-            # aria-hidden while a dialog is open, so only short chrome counts.
-            and len(tag.get_text(" ", strip=True)) < 200
-        ):
+        elif is_short_aria_hidden_chrome(tag):
             hidden_ids.add(id(tag))
-    # Identify visible text while skipping noise subtrees. BeautifulSoup's
-    # ``Tag.__hash__`` calls ``str(self)`` and ``Tag.__eq__`` matches on HTML
-    # string equality, so storing tags directly in a set serializes subtrees
-    # and falsely drops identical visible tags elsewhere in the document.
-    # We use memoized ancestor lookup keyed by Python object ``id()``, which
-    # runs in nanoseconds, never serializes, and avoids false positives.
-    noise_ids: set[int] = {id(tag) for tag in noise_tags} | hidden_ids
+    return hidden_ids
+
+
+def _make_noise_checker(excluded_ids: set[int]) -> Callable[[object], bool]:
+    """Return a memoized ancestor predicate keyed by ``id()`` (avoids ``Tag.__hash__``)."""
+    noise_ids = set(excluded_ids)
     safe_ids: set[int] = set()
 
     def _is_in_noise(node: object) -> bool:
@@ -142,72 +153,68 @@ def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceR
         safe_ids.update(path)
         return False
 
-    text_root = soup.body or soup
-    text = " ".join(
+    return _is_in_noise
+
+
+def _join_visible_text(text_root: Tag | BeautifulSoup, is_in_noise: Callable[[object], bool]) -> str:
+    return " ".join(
         value
         for node in text_root.find_all(string=True)
         if node.parent is not None
         and not isinstance(node, (Comment, Doctype))
-        and not _is_in_noise(node)
+        and not is_in_noise(node)
         and (value := str(node).strip())
     )
-    has_noscript_fallback = False
-    if len(text) < 250:
-        substantive_fallback_ids: set[int] = set()
-        for tag in noise_tags:
-            if tag.name == "noscript":
-                ns_text = tag.get_text(" ", strip=True)
-                if len(ns_text) >= 150 and not is_js_notice_text(ns_text):
-                    substantive_fallback_ids.add(id(tag))
-            elif tag.name == "template" and isinstance(tag, Tag):
-                if is_substantive_template(tag):
-                    substantive_fallback_ids.add(id(tag))
-        if substantive_fallback_ids:
-            has_noscript_fallback = True
-            noise_ids = {
-                id(tag)
-                for tag in noise_tags
-                if id(tag) not in substantive_fallback_ids
-            } | hidden_ids
-            safe_ids.clear()
-            text = " ".join(
-                value
-                for node in text_root.find_all(string=True)
-                if node.parent is not None
-                and not isinstance(node, (Comment, Doctype))
-                and not _is_in_noise(node)
-                and (value := str(node).strip())
-            )
-    lowered_text = text.lower()
-    # HTML-level pattern matches use a case-insensitive regex over the raw
-    # HTML string instead of ``html.lower()``; lower-casing a 25 MB string
-    # allocates a second 25 MB copy for no functional benefit when every
-    # downstream match is already case-insensitive (``re.IGNORECASE``).
-    text_len = len(text)
-    word_count = len(re.findall(r"\w+", text, re.UNICODE))
-    reasons: list[str] = []
-    # Baseline 0.20 reflects the empirical observation that even very short
-    # but well-formed pages (e.g. a 200-character FAQ answer) still deserve
-    # some confidence; we are not starting from zero.
-    score = 0.20
 
-    # Smooth length contribution: useful up to roughly 1,500 visible characters.
-    # Cap 0.38 was calibrated against a corpus of news/article pages where
-    # length alone explained ~38 % of variance between SSR and SPA shells.
-    score += min(0.38, math.log1p(text_len) / math.log(1501) * 0.38)
-    # Single unified traversal for tag-name-based element collections.
-    paragraphs: list = []
-    headings: list = []
-    semantic: list = []
-    structured: list = []
+
+def _extract_visible_text(
+    text_root: Tag | BeautifulSoup,
+    noise_tags: list[Tag],
+    hidden_ids: set[int],
+) -> tuple[str, Callable[[object], bool], bool]:
+    """Extract visible text, retrying with substantive ``<noscript>``/``<template>`` fallbacks."""
+    is_in_noise = _make_noise_checker({id(tag) for tag in noise_tags} | hidden_ids)
+    text = _join_visible_text(text_root, is_in_noise)
+    if len(text) >= 250:
+        return text, is_in_noise, False
+
+    substantive_fallback_ids: set[int] = set()
+    for tag in noise_tags:
+        if tag.name == "noscript":
+            ns_text = tag.get_text(" ", strip=True)
+            if len(ns_text) >= 150 and not is_js_notice_text(ns_text):
+                substantive_fallback_ids.add(id(tag))
+        elif tag.name == "template" and isinstance(tag, Tag) and is_substantive_template(tag):
+            substantive_fallback_ids.add(id(tag))
+    if not substantive_fallback_ids:
+        return text, is_in_noise, False
+
+    fallback_excluded = {
+        id(tag) for tag in noise_tags if id(tag) not in substantive_fallback_ids
+    } | hidden_ids
+    is_in_noise = _make_noise_checker(fallback_excluded)
+    return _join_visible_text(text_root, is_in_noise), is_in_noise, True
+
+
+def _collect_structural_elements(
+    soup: BeautifulSoup,
+    is_in_noise: Callable[[object], bool],
+) -> _StructuralSignals:
+    """Single unified traversal for tag-name-based element collections."""
+    paragraphs: list[Tag] = []
+    headings: list[Tag] = []
+    semantic: list[Tag] = []
+    structured: list[Tag] = []
     nav_texts: list[str] = []
     main_texts: list[str] = []
     for tag in soup.find_all(
-        ["p", "h1", "h2", "h3", "h4", "h5", "h6",
-         "main", "article", "section",
-         "ul", "ol", "table", "pre", "blockquote", "nav"]
+        [
+            "p", "h1", "h2", "h3", "h4", "h5", "h6",
+            "main", "article", "section",
+            "ul", "ol", "table", "pre", "blockquote", "nav",
+        ]
     ):
-        if _is_in_noise(tag):
+        if is_in_noise(tag):
             continue
         name = tag.name
         if name == "p":
@@ -222,31 +229,52 @@ def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceR
             structured.append(tag)
         elif name == "nav":
             nav_texts.append(tag.get_text(" ", strip=True, types=_VISIBLE_STRING_TYPES))
-    if paragraphs:
-        # Paragraph count is a strong SSR signal (SPAs rarely emit many <p>
-        # tags before hydration).  Cap 0.12 ≈ 5 paragraphs; after that the
-        # marginal information is dominated by length.
-        score += min(0.12, len(paragraphs) * 0.025)
-    if headings:
-        # Heading hierarchy is a strong editorial signal.  Cap 0.07 ≈
-        # 4 headings; further headings add little confidence.
-        score += min(0.07, len(headings) * 0.02)
-    if semantic and any(len(tag.get_text(" ", strip=True, types=_VISIBLE_STRING_TYPES)) > 120 for tag in semantic):
-        # A non-trivial <main>/<article>/<section> body is a near-certain
-        # signal of server-rendered content (single 0.10 bonus).
+    return _StructuralSignals(
+        paragraphs=paragraphs,
+        headings=headings,
+        semantic=semantic,
+        structured=structured,
+        nav_text=" ".join(nav_texts),
+        main_text=" ".join(main_texts),
+    )
+
+
+def _score_positive_signals(
+    soup: BeautifulSoup,
+    *,
+    text_len: int,
+    lowered_text: str,
+    title: str,
+    normalized_title: str,
+    word_count: int,
+    signals: _StructuralSignals,
+) -> tuple[float, bool]:
+    # Baseline 0.20 reflects the empirical observation that even very short
+    # but well-formed pages (e.g. a 200-character FAQ answer) still deserve
+    # some confidence; we are not starting from zero.
+    score = 0.20
+    # Smooth length contribution: useful up to roughly 1,500 visible characters.
+    # Cap 0.38 was calibrated against a corpus of news/article pages where
+    # length alone explained ~38 % of variance between SSR and SPA shells.
+    score += min(0.38, math.log1p(text_len) / math.log(1501) * 0.38)
+    if signals.paragraphs:
+        # Cap 0.12 ≈ 5 paragraphs; strong SSR signal.
+        score += min(0.12, len(signals.paragraphs) * 0.025)
+    if signals.headings:
+        # Cap 0.07 ≈ 4 headings; editorial hierarchy signal.
+        score += min(0.07, len(signals.headings) * 0.02)
+    if signals.semantic and any(
+        len(tag.get_text(" ", strip=True, types=_VISIBLE_STRING_TYPES)) > 120
+        for tag in signals.semantic
+    ):
         score += 0.10
-    if structured:
-        # Lists/tables/code blocks (0.015 each, cap 0.06 ≈ 4) indicate the
-        # page rendered structural markup rather than just a script shell.
-        score += min(0.06, len(structured) * 0.015)
-    if word_count > 100 and len(set(text.lower().split())) / max(word_count, 1) > 0.35:
-        # Type-token ratio > 0.35 rules out keyword-stuffed placeholder pages.
+    if signals.structured:
+        score += min(0.06, len(signals.structured) * 0.015)
+    if word_count > 100 and len(set(lowered_text.split())) / max(word_count, 1) > 0.35:
         score += 0.05
-    if text_len > 500 and len(paragraphs) >= 3:
-        # "Long enough AND at least 3 paragraphs" is the empirical cut-point
-        # that distinguishes articles from landing-page hero blocks.
+    if text_len > 500 and len(signals.paragraphs) >= 3:
         score += 0.05
-    normalized_title = re.sub(r"\s+", " ", title.strip().lower())
+
     is_bare_domain_title = bool(_BARE_DOMAIN_TITLE_RE.match(normalized_title))
     title_tokens = {token for token in re.findall(r"\w+", title.lower()) if len(token) > 3}
     body_tokens = set(re.findall(r"\w+", lowered_text))
@@ -256,31 +284,43 @@ def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceR
         and not (is_bare_domain_title and text_len < 250)
     )
     if title_overlap:
-        # Title/keyword overlap is a weak but cheap topic-coherence signal.
         score += 0.03
     if soup.find("meta", attrs={"name": re.compile(r"description", re.I)}):
-        # A real description meta-tag correlates with hand-authored pages.
         score += 0.02
+    return score, title_overlap
 
-    main_text = " ".join(main_texts)
+
+def _classify_and_penalize(
+    html: str,
+    soup: BeautifulSoup,
+    *,
+    score: float,
+    text_len: int,
+    lowered_text: str,
+    normalized_title: str,
+    word_count: int,
+    script_size: int,
+    body_hidden_by_css: bool,
+    has_noscript_fallback: bool,
+    title_overlap: bool,
+    signals: _StructuralSignals,
+) -> ConfidenceReport:
+    reasons: list[str] = []
     has_substantive_content = (
         not body_hidden_by_css
         and (
             text_len >= 250
-            or (len(paragraphs) >= 2 and text_len >= 100)
-            or len(main_text) >= 80
-            or (bool(headings) and len(paragraphs) >= 2)
+            or (len(signals.paragraphs) >= 2 and text_len >= 100)
+            or len(signals.main_text) >= 80
+            or (bool(signals.headings) and len(signals.paragraphs) >= 2)
             or word_count >= 40
         )
     )
     strong_challenge = (
         any(pattern in lowered_text for pattern in STRONG_CHALLENGE_PATTERNS)
-        and (text_len < 400 or not (bool(paragraphs) or bool(semantic)))
+        and (text_len < 400 or not (bool(signals.paragraphs) or bool(signals.semantic)))
     )
-    dom_challenge = (
-        bool(_CHALLENGE_DOM_RE.search(html))
-        and not has_substantive_content
-    )
+    dom_challenge = bool(_CHALLENGE_DOM_RE.search(html)) and not has_substantive_content
     weak_hits = sum(pattern in lowered_text for pattern in WEAK_CHALLENGE_PATTERNS)
     weak_title = any(
         normalized_title == pattern or normalized_title.startswith(f"{pattern} |")
@@ -289,11 +329,11 @@ def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceR
     weak_challenge = bool(
         weak_hits
         and text_len < 300
-        and (weak_title or (not semantic and not paragraphs))
+        and (weak_title or (not signals.semantic and not signals.paragraphs))
     )
     challenge = strong_challenge or dom_challenge or weak_challenge
     explicit_js = any(pattern in lowered_text for pattern in JS_PATTERNS) and (
-        text_len < 400 or not (bool(paragraphs) or bool(semantic))
+        text_len < 400 or not (bool(signals.paragraphs) or bool(signals.semantic))
     )
     framework = bool(_FRAMEWORK_RE.search(html))
     mounts = soup.select("#app:empty, #root:empty, #__next:empty, [data-reactroot]:empty")
@@ -307,11 +347,8 @@ def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceR
     placeholder = any(pattern in lowered_text for pattern in PLACEHOLDER_PATTERNS)
     wall = any(pattern in lowered_text for pattern in WALL_PATTERNS)
     refresh = bool(soup.find("meta", attrs={"http-equiv": re.compile(r"^refresh$", re.I)}))
-    navigation_text = " ".join(nav_texts)
 
-    # Reward coherent server-rendered documents continuously. Limiting this
-    # bonus to <400 characters created a cliff where adding content lowered
-    # confidence and triggered unnecessary browser fallbacks.
+    # Reward coherent server-rendered documents continuously.
     coherent_static = (
         not shell
         and not challenge
@@ -320,30 +357,29 @@ def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceR
         and not refresh
         and (not mounts or has_noscript_fallback)
         and not explicit_js
-        and (script_size < 25_000 or script_size < max(5_000, text_len * 10) or (has_noscript_fallback and text_len >= 400))
+        and (
+            script_size < 25_000
+            or script_size < max(5_000, text_len * 10)
+            or (has_noscript_fallback and text_len >= 400)
+        )
         and text_len >= 80
         and word_count >= 12
-        and (bool(paragraphs) or bool(headings))
-        and (title_overlap or bool(headings))
+        and (bool(signals.paragraphs) or bool(signals.headings))
+        and (title_overlap or bool(signals.headings))
     )
     if coherent_static:
         score += 0.28
-        if headings and paragraphs:
+        if signals.headings and signals.paragraphs:
             score += 0.08
         if title_overlap:
             score += 0.05
 
     # Penalty coefficients below were tuned on a labeled corpus of 500+
     # pages spanning SSR, SPA shells, login walls, and captcha interstitials.
-    # Each value was chosen so the cumulative penalty still leaves the final
-    # score below the 0.80 browser-fallback threshold for the targeted case.
     if text_len < 80:
-        # Sub-80-char documents are essentially empty; this is the cliff we
-        # accept as "not a real page".
         score -= 0.30
         reasons.append("very little visible text")
     elif text_len < 250 and not coherent_static:
-        # Short but not trivially empty — still suspicious without SSR cues.
         score -= 0.14
         reasons.append("short visible text")
     elif coherent_static and text_len < 250:
@@ -352,39 +388,84 @@ def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceR
         score = min(score, 0.08)
         reasons.append("challenge or anti-bot page detected")
     if explicit_js:
-        # Pages that beg for JavaScript are almost always SPA shells; the
-        # penalty is large enough to push the score below threshold.
         score -= 0.35
         reasons.append("document asks for JavaScript")
     if mounts:
-        # Empty React/Vue/Angular mount point with no rendered content.
         score -= 0.22
         reasons.append("empty application mount point")
     if framework and text_len < 400:
-        # Framework bootstrap detected with little rendered text.
         score -= 0.15
         reasons.append("framework bootstrap with little rendered text")
     if script_size > max(10_000, text_len * 8) and text_len < 400:
-        # JavaScript payload dwarfs visible content — SPA shell signature.
         score -= 0.12
         reasons.append("large script payload with little visible content")
     if placeholder and text_len < 400:
-        # "Loading…" / "Please wait…" placeholders.
         score -= 0.18
         shell = True
         reasons.append("loading placeholder detected")
-    if wall and len(main_text) < 200:
-        # Consent / sign-in / paywall interstitials.
+    if wall and len(signals.main_text) < 200:
         score -= 0.20
         reasons.append("login or consent wall detected")
     if refresh and text_len < 400:
-        # <meta http-equiv="refresh"> on a near-empty body — anti-bot redirect.
         score -= 0.15
         reasons.append("suspicious redirect document")
-    if text_len and len(navigation_text) / text_len > 0.75 and len(main_text) < 120:
-        # Page body is mostly navigation links, very little real content.
+    if text_len and len(signals.nav_text) / text_len > 0.75 and len(signals.main_text) < 120:
         score -= 0.12
         reasons.append("document is mostly navigation")
     if not reasons:
         reasons.append("document contains substantial rendered content")
     return ConfidenceReport(round(max(0.0, min(1.0, score)), 3), tuple(reasons), challenge, shell)
+
+
+def analyze_html(html: str, *, soup: BeautifulSoup | None = None) -> ConfidenceReport:
+    """Estimate document completeness from several positive and negative signals.
+
+    When *soup* is provided it is used directly instead of re-parsing *html*,
+    saving one full BeautifulSoup parse on paths that already have a tree.
+    """
+    if not html or not html.strip():
+        return ConfidenceReport(0.0, ("empty document",), javascript_shell=True)
+    if soup is None:
+        soup = BeautifulSoup(html, "lxml")
+
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    normalized_title = re.sub(r"\s+", " ", title.strip().lower())
+
+    # Inspect noise tags without mutating the caller's tree (JSON-LD scripts stay intact).
+    noise_tags = soup(["script", "style", "template", "noscript"])
+    script_size = sum(len(str(tag)) for tag in noise_tags if tag.name == "script")
+    body_hidden_by_css = _is_body_hidden_by_css(soup, noise_tags)
+    hidden_ids = _collect_hidden_ids(soup)
+
+    text, is_in_noise, has_noscript_fallback = _extract_visible_text(
+        soup.body or soup,
+        noise_tags,
+        hidden_ids,
+    )
+    lowered_text = text.lower()
+    text_len = len(text)
+    word_count = len(re.findall(r"\w+", text, re.UNICODE))
+    signals = _collect_structural_elements(soup, is_in_noise)
+    score, title_overlap = _score_positive_signals(
+        soup,
+        text_len=text_len,
+        lowered_text=lowered_text,
+        title=title,
+        normalized_title=normalized_title,
+        word_count=word_count,
+        signals=signals,
+    )
+    return _classify_and_penalize(
+        html,
+        soup,
+        score=score,
+        text_len=text_len,
+        lowered_text=lowered_text,
+        normalized_title=normalized_title,
+        word_count=word_count,
+        script_size=script_size,
+        body_hidden_by_css=body_hidden_by_css,
+        has_noscript_fallback=has_noscript_fallback,
+        title_overlap=title_overlap,
+        signals=signals,
+    )

@@ -40,46 +40,14 @@ _DEFAULT_INLINE_SOURCE_LIMIT = 4_096
 _DEFAULT_MAX_ASSET_ITEMS = 100
 _DEFAULT_MAX_ASSET_BYTES = 64 * 1024
 
-# Attribute whitelist used in compact mode to keep the tree payload small.
-_COMPACT_ATTR_WHITELIST = frozenset(
-    {
-        "id",
-        "class",
-        "role",
-        "data-testid",
-        "data-test",
-        "data-id",
-        "aria-label",
-        "aria-labelledby",
-        "aria-describedby",
-        "href",
-        "name",
-        "type",
-        "value",
-        "placeholder",
-        "title",
-        "alt",
-        "src",
-        "for",
-        "disabled",
-        "hidden",
-        "target",
-        "rel",
-        "tabindex",
-        "contenteditable",
-    }
-)
-
 
 @dataclass(slots=True, frozen=True)
 class StructureLimits:
     """Bounds for the structure extractor.
 
     ``inline_source_limit`` is applied per ``<style>`` / ``<script>`` block.
-    ``compact`` switches on the LLM/developer-friendly output: the selector
-    triples are still emitted for developer ergonomics, but verbose fields
-    (``unique_selector`` duplicates, all inline script content, non-essential
-    attributes) are dropped or trimmed.
+    Compact LLM-friendly projection is handled purely during serialization
+    (``PageStructure.to_dict(compact=True)`` / ``FetchResult.json(compact_structure=True)``).
     """
 
     max_depth: int = _DEFAULT_MAX_DEPTH
@@ -88,7 +56,6 @@ class StructureLimits:
     inline_source_limit: int = _DEFAULT_INLINE_SOURCE_LIMIT
     max_asset_items: int = _DEFAULT_MAX_ASSET_ITEMS
     max_asset_bytes: int = _DEFAULT_MAX_ASSET_BYTES
-    compact: bool = False
 
     def __post_init__(self) -> None:
         for name in ("max_depth", "max_nodes", "text_preview", "inline_source_limit", "max_asset_items", "max_asset_bytes"):
@@ -133,28 +100,15 @@ def extract_structure(
     base_url: str | None = None,
     *,
     limits: StructureLimits | None = None,
-    compact: bool | None = None,
 ) -> PageStructure:
     """Return a bounded :class:`PageStructure` summary of the supplied HTML.
 
     *base_url* is used to absolutize external asset references; pass ``None``
     when the document was loaded from a local file or the absolute URLs are
-    already present in the markup. Pass ``StructureLimits(compact=True)`` (or
-    rely on the caller's choice in :meth:`PageFetch.fetch`) to receive the
-    smaller, LLM-friendly variant.
+    already present in the markup.
     """
     if limits is None:
-        limits = StructureLimits(compact=bool(compact)) if compact is not None else StructureLimits()
-    elif compact is not None:
-        limits = StructureLimits(
-            max_depth=limits.max_depth,
-            max_nodes=limits.max_nodes,
-            text_preview=limits.text_preview,
-            inline_source_limit=limits.inline_source_limit,
-            max_asset_items=limits.max_asset_items,
-            max_asset_bytes=limits.max_asset_bytes,
-            compact=compact,
-        )
+        limits = StructureLimits()
     soup = (
         html_or_soup
         if isinstance(html_or_soup, BeautifulSoup)
@@ -352,7 +306,7 @@ def _describe(
     counters[0] += 1
     truncated = False
     text = _short_text(tag, limits.text_preview)
-    attrs = _filtered_attrs(tag, compact=limits.compact)
+    attrs = _filtered_attrs(tag)
     selector = _build_selector(tag, attrs)
     segment = _path_segment(tag, attrs)
     path = f"{parent_path} > {segment}" if parent_path else segment
@@ -363,17 +317,14 @@ def _describe(
         action_counters[0] += 1
         action_id = action_counters[0]
 
-    # In compact mode unique_selector is skipped unless the node is interactive.
-    # In normal mode, derive it in O(1) using precomputed single-pass counts.
+    # Derive unique_selector in O(1) using precomputed single-pass counts.
     ident = attrs.get("id")
     if ident and id_counts and id_counts.get(ident, 0) == 1:
-        computed_unique = f"#{_css_escape(ident)}"
+        unique_selector = f"#{_css_escape(ident)}"
     elif tag_counts and tag_counts.get(tag.name, 0) == 1:
-        computed_unique = tag.name
+        unique_selector = tag.name
     else:
-        computed_unique = path
-
-    unique_selector = "" if limits.compact and not is_interactive else computed_unique
+        unique_selector = path
 
     children: list[StructureNode] = []
     has_element_children = any(isinstance(child, Tag) for child in tag.children)
@@ -444,20 +395,11 @@ _ATTR_BLACKLIST = frozenset(
 )
 
 
-def _filtered_attrs(tag: Tag, *, compact: bool = False) -> dict[str, str]:
-    """Return a JSON-safe attribute map, dropping event handlers and styles.
-
-    In *compact* mode the map is additionally filtered to
-    :data:`_COMPACT_ATTR_WHITELIST` so the tree payload stays focused on the
-    fields an LLM or developer is most likely to ask about (selectors, ARIA,
-    test hooks, form bindings). ``id`` and ``class`` are always kept because
-    they are the building blocks of the generated CSS selectors.
-    """
+def _filtered_attrs(tag: Tag) -> dict[str, str]:
+    """Return a JSON-safe attribute map, dropping event handlers and inline styles."""
     attrs: dict[str, str] = {}
     for key, value in tag.attrs.items():
         if key.startswith("on") or key in _ATTR_BLACKLIST:
-            continue
-        if compact and key not in _COMPACT_ATTR_WHITELIST and not key.startswith("aria-"):
             continue
         attrs[str(key)] = _stringify(value)
     return attrs

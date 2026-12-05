@@ -78,6 +78,41 @@ WEAK_CHALLENGE_PHRASES: tuple[str, ...] = (
     "リクエストが多すぎます",
 )
 
+# Canonical shared marker groups composed into DOM, script, byte, and provider registries.
+_POW_MARKERS: tuple[str, ...] = (
+    "/_pow/solve",
+    "__identity_pow_cookie_check",
+    "recaptchachallengepageui",
+    "grecaptcha.enterprise.execute",
+)
+_CLOUDFLARE_DOM_MARKERS: tuple[str, ...] = (
+    "cf-chl-",
+    "cf-turnstile",
+    "_cf_chl_opt",
+    "challenge-form",
+    "challenge-error-text",
+    "challenge-stage",
+    "challenge-running",
+)
+_CLOUDFLARE_BLOCK_PHRASES: tuple[str, ...] = (
+    "just a moment",
+    "attention required",
+    "sorry, you have been blocked",
+    "cf-error-details",
+    "error code: 1020",
+)
+_RECAPTCHA_MARKERS: tuple[str, ...] = (
+    "g-recaptcha",
+    "recaptcha.net",
+    "recaptcha.google.com",
+    "recaptchachallengepageui",
+    "grecaptcha.enterprise.execute",
+)
+_HCAPTCHA_MARKERS: tuple[str, ...] = (
+    "h-captcha",
+    "hcaptcha.com",
+)
+
 # Extra tokens inspected by the fast in-page JS readiness probe alongside STRONG_CHALLENGE_PHRASES.
 _EXTRA_JS_METRIC_PHRASES: tuple[str, ...] = (
     "security check",
@@ -121,57 +156,44 @@ EXPANDER_CHALLENGE_GUARD_SELECTOR: str = ", ".join(
 )
 
 # Tokens searched directly in raw HTML to detect challenge containers/scripts.
-CHALLENGE_DOM_TOKENS: tuple[str, ...] = (
-    "cf-chl-",
-    "g-recaptcha",
-    "h-captcha",
-    "cf-turnstile",
-    "challenge-form",
-    "challenge-error-text",
-    "challenge-stage",
-    "challenge-running",
-    "_cf_chl_opt",
-    "validatecaptcha",
-    "/_pow/solve",
-    "__identity_pow_cookie_check",
-    "challengeid",
-    "challengedomain",
-    "cookie-required",
-    "recaptchachallengepageui",
-    "grecaptcha.enterprise.execute",
+CHALLENGE_DOM_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *_CLOUDFLARE_DOM_MARKERS,
+            "g-recaptcha",
+            "h-captcha",
+            "validatecaptcha",
+            *_POW_MARKERS,
+            "challengeid",
+            "challengedomain",
+            "cookie-required",
+        )
+    )
 )
 
 # Script substrings that signal inline PoW / challenge bootstraps on low-text pages.
-POW_SCRIPT_TOKENS: tuple[str, ...] = (
-    "/_pow/solve",
-    "__identity_pow_cookie_check",
-    "RecaptchaChallengePageUi",
-    "grecaptcha.enterprise.execute",
-)
+POW_SCRIPT_TOKENS: tuple[str, ...] = _POW_MARKERS
 
 # Byte markers checked in the first 8 KiB of HTTP responses for fast WAF detection.
-_WAF_BYTE_STRINGS: tuple[str, ...] = (
-    "cf-chl-bypass",
-    "cf_chl_opt",
-    "__cf_chl_jschl_tk__",
-    "cf-turnstile",
-    "cf-error-details",
-    "challenge-running",
-    "checking your browser",
-    "verify you are human",
-    "just a moment",
-    "attention required",
-    "sorry, you have been blocked",
-    "error code: 1020",
-    "akamai bot manager",
-    "perimeterx",
-    "datadome",
-    "kasada",
-    "px-captcha",
-    "/_pow/solve",
-    "__identity_pow_cookie_check",
-    "recaptchachallengepageui",
-    "grecaptcha.enterprise.execute",
+_WAF_BYTE_STRINGS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            "cf-chl-bypass",
+            "cf_chl_opt",
+            "__cf_chl_jschl_tk__",
+            "cf-turnstile",
+            "challenge-running",
+            "checking your browser",
+            "verify you are human",
+            *_CLOUDFLARE_BLOCK_PHRASES,
+            "akamai bot manager",
+            "perimeterx",
+            "datadome",
+            "kasada",
+            "px-captcha",
+            *_POW_MARKERS,
+        )
+    )
 )
 WAF_CHALLENGE_MARKERS: tuple[bytes, ...] = tuple(s.encode("ascii") for s in _WAF_BYTE_STRINGS)
 
@@ -261,10 +283,8 @@ def looks_like_waf_challenge(
     headers: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True when *content* or *headers* carry WAF challenge markers."""
-    if headers:
-        lowered_keys = {str(k).lower() for k in headers}
-        if any(h in lowered_keys for h in WAF_CHALLENGE_HEADERS):
-            return True
+    if has_waf_challenge_header(headers):
+        return True
     if not content:
         return False
     head = content[:8192].lower()
@@ -311,30 +331,20 @@ def detect_challenge_provider(
         return "arkose"
     if "geetest.com" in sample or "gt_captcha" in sample:
         return "geetest"
-    if "h-captcha" in sample or "hcaptcha.com" in sample:
+    if any(tok in sample for tok in _HCAPTCHA_MARKERS):
         return "hcaptcha"
-    if (
-        "g-recaptcha" in sample
-        or "recaptcha.net" in sample
-        or "recaptcha.google.com" in sample
-        or "recaptchachallengepageui" in sample
-        or "grecaptcha.enterprise.execute" in sample
-    ):
+    if any(tok in sample for tok in _RECAPTCHA_MARKERS):
         return "recaptcha"
     if (
         "cf-mitigated" in hdrs
-        or "cf-turnstile" in sample
-        or "cf-chl-" in sample
-        or "_cf_chl_opt" in sample
-        or "challenges.cloudflare.com" in sample
+        or any(
+            tok in sample
+            for tok in ("cf-turnstile", "cf-chl-", "_cf_chl_opt", "challenges.cloudflare.com")
+        )
         or (
             ("cf-ray" in hdrs or "cloudflare" in server)
             and (
-                "just a moment" in sample
-                or "attention required" in sample
-                or "sorry, you have been blocked" in sample
-                or "cf-error-details" in sample
-                or "error code: 1020" in sample
+                any(phrase in sample for phrase in _CLOUDFLARE_BLOCK_PHRASES)
                 or (is_block_status and bare_body)
             )
         )
@@ -402,8 +412,8 @@ def _build_js_in_page_metrics_probe() -> str:
     if (bodyText < 600) {{
         const scripts = document.querySelectorAll('script');
         for (const s of scripts) {{
-            const sc = (s.textContent || '') + ' ' + (s.src || '');
-            if (powTokens.some(tok => sc.includes(tok)) || (sc.includes('challengeId') && sc.includes('location.reload'))) {{
+            const sc = ((s.textContent || '') + ' ' + (s.src || '')).toLowerCase();
+            if (powTokens.some(tok => sc.includes(tok)) || (sc.includes('challengeid') && sc.includes('location.reload'))) {{
                 hasChallengeScript = true;
                 break;
             }}

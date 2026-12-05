@@ -14,19 +14,12 @@ from bs4 import BeautifulSoup
 from ..constants import SAFE_RESPONSE_HEADERS
 from ..exceptions import TransportFailure
 from ..models import FetchErrorInfo, FetchResult
+from ..utils.headers import header_value
 from .detector import ConfidenceReport
 from .html import process_html
+from .non_html import DOCUMENT_PROCESSORS, MissingOptionalDependency
 from .sections import pop_section_attrs, render_clean_raw_html, restore_section_attrs
-from .non_html import (
-    MissingOptionalDependency,
-    process_csv,
-    process_docx,
-    process_json,
-    process_pdf,
-    process_text,
-    process_xml,
-)
-from .structure import StructureLimits, extract_structure
+from .structure import extract_structure
 
 
 _META_CHARSET_RE = re.compile(
@@ -48,16 +41,6 @@ class DocumentPayload:
     headers: Mapping[str, str]
     content: bytes
     encoding: str | None = None
-
-
-def _header_get(headers: Mapping[str, str] | None, name: str, default: str = "") -> str:
-    if not headers:
-        return default
-    target = name.lower()
-    for key, value in headers.items():
-        if str(key).lower() == target:
-            return str(value)
-    return default
 
 
 def decode_response_body(response: DocumentPayload) -> str:
@@ -142,7 +125,7 @@ def parse_content_type(header: str | None) -> str:
 
 def _effective_mime(headers: Mapping[str, str] | None, fallback: str) -> str:
     """Return normalized Content-Type header unless missing or generic octet-stream."""
-    ct = parse_content_type(_header_get(headers, "Content-Type"))
+    ct = parse_content_type(header_value(headers, "Content-Type"))
     return fallback if ct == "application/octet-stream" else ct
 
 
@@ -225,28 +208,6 @@ def looks_like_html(content: bytes) -> bool:
     )
 
 
-def is_pdf_content(
-    content_type: str,
-    content: bytes,
-    url: str | None = None,
-    *,
-    filename: str | None = None,
-) -> bool:
-    """Check if content represents a PDF file by magic bytes, content-type, or filename/URL."""
-    if content and content.startswith(b"%PDF-"):
-        return True
-    ct = parse_content_type(content_type)
-    if _is_html_mime(ct) or looks_like_html(content):
-        return False
-    if ct in ("application/pdf", "application/x-pdf"):
-        return True
-    clean_name = (filename or "").strip().lower()
-    has_pdf_ext = _clean_url_path(url).endswith(".pdf") or clean_name.endswith(".pdf")
-    if has_pdf_ext and not content:
-        return True
-    return False
-
-
 def detect_document_kind(
     content_type: str,
     content: bytes,
@@ -270,7 +231,9 @@ def detect_document_kind(
     # Declared text/html or HTML byte sniff beats misleading URL extensions (.md, .pdf).
     if _is_html_mime(ct) or (not explicit_non_html and looks_like_html(content)):
         return "html"
-    if is_pdf_content(ct, content, url=url, filename=filename):
+
+    has_pdf_ext = clean_path.endswith(".pdf") or clean_name.endswith(".pdf")
+    if ct in ("application/pdf", "application/x-pdf") or (has_pdf_ext and not content):
         return "pdf"
 
     has_docx_ext = clean_path.endswith(".docx") or clean_name.endswith(".docx")
@@ -350,30 +313,20 @@ def build_html_result(
     soup: BeautifulSoup | None = None,
     confidence: ConfidenceReport | None = None,
     include_structure: bool = False,
-    compact_structure: bool = False,
 ) -> FetchResult:
     """Transform raw HTML and metadata into a fully structured FetchResult."""
-    limits = StructureLimits(compact=compact_structure) if compact_structure else None
     # Capture clean raw HTML and structural summary BEFORE process_html mutates soup in place.
     if soup is not None:
         saved_section_attrs = pop_section_attrs(soup)
         try:
             clean_raw_html = str(soup) if saved_section_attrs else html
-            structure = (
-                extract_structure(soup, final_url, limits=limits)
-                if include_structure
-                else None
-            )
+            structure = extract_structure(soup, final_url) if include_structure else None
         finally:
             if saved_section_attrs:
                 restore_section_attrs(saved_section_attrs)
     else:
         clean_raw_html = render_clean_raw_html(html, None)
-        structure = (
-            extract_structure(clean_raw_html, final_url, limits=limits)
-            if include_structure
-            else None
-        )
+        structure = extract_structure(clean_raw_html, final_url) if include_structure else None
 
     try:
         processed = process_html(
@@ -418,126 +371,57 @@ def build_html_result(
     )
 
 
-def build_pdf_result(url: str, response: DocumentPayload, proxy: str) -> FetchResult:
-    """Process a PDF response and construct a FetchResult."""
-    try:
-        doc = process_pdf(response.content)
-    except MissingOptionalDependency as exc:
-        raise TransportFailure(
-            FetchErrorInfo("missing_dependency", str(exc), False, type(exc).__name__)
-        ) from exc
-    except Exception as exc:
-        raise TransportFailure(
-            FetchErrorInfo(
-                "pdf_parse_error",
-                "PDF could not be parsed",
-                False,
-                type(exc).__name__,
-            )
-        ) from exc
-    return build_document_result(url, response, proxy, doc, "pdf", "application/pdf")
+@dataclass(slots=True, frozen=True)
+class _NonHtmlSpec:
+    method: str
+    fallback_mime: str
+    fixed_mime: bool = False
+    error_code: str | None = None
+    error_message: str | None = None
+    include_exc_detail: bool = False
+    include_raw_source: bool = False
 
 
-def build_docx_result(url: str, response: DocumentPayload, proxy: str) -> FetchResult:
-    """Process a DOCX response and construct a FetchResult."""
-    try:
-        doc = process_docx(response.content)
-    except Exception as exc:
-        raise TransportFailure(
-            FetchErrorInfo(
-                "docx_parse_error",
-                f"DOCX could not be parsed: {exc}",
-                False,
-                type(exc).__name__,
-            )
-        ) from exc
-    return build_document_result(
-        url,
-        response,
-        proxy,
-        doc,
+_NON_HTML_SPECS: dict[str, _NonHtmlSpec] = {
+    "pdf": _NonHtmlSpec(
+        "pdf",
+        "application/pdf",
+        fixed_mime=True,
+        error_code="pdf_parse_error",
+        error_message="PDF could not be parsed",
+    ),
+    "docx": _NonHtmlSpec(
         "docx",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    )
-
-
-def build_csv_result(
-    url: str,
-    response: DocumentPayload,
-    proxy: str,
-    delimiter: str | None = None,
-) -> FetchResult:
-    """Process a CSV or TSV response and construct a FetchResult."""
-    try:
-        doc = process_csv(response.content, encoding=response.encoding, delimiter=delimiter)
-    except Exception as exc:
-        raise TransportFailure(
-            FetchErrorInfo(
-                "csv_parse_error",
-                f"CSV could not be parsed: {exc}",
-                False,
-                type(exc).__name__,
-            )
-        ) from exc
-    fallback_ct = "text/tab-separated-values" if delimiter == "\t" else "text/csv"
-    return build_document_result(
-        url,
-        response,
-        proxy,
-        doc,
+        _DOCX_MIME,
+        fixed_mime=True,
+        error_code="docx_parse_error",
+        error_message="DOCX could not be parsed",
+        include_exc_detail=True,
+    ),
+    "csv": _NonHtmlSpec(
         "csv",
-        _effective_mime(response.headers, fallback_ct),
-    )
-
-
-def build_json_result(url: str, response: DocumentPayload, proxy: str) -> FetchResult:
-    """Process a JSON response and construct a FetchResult."""
-    doc = process_json(response.content, encoding=response.encoding)
-    return build_document_result(
-        url,
-        response,
-        proxy,
-        doc,
-        "json",
-        _effective_mime(response.headers, "application/json"),
-    )
-
-
-def build_xml_result(url: str, response: DocumentPayload, proxy: str) -> FetchResult:
-    """Process an XML response and construct a FetchResult."""
-    try:
-        doc = process_xml(response.content, response.encoding)
-    except Exception as exc:
-        raise TransportFailure(
-            FetchErrorInfo(
-                "xml_parse_error",
-                "XML could not be parsed",
-                False,
-                type(exc).__name__,
-            )
-        ) from exc
-    return build_document_result(
-        url,
-        response,
-        proxy,
-        doc,
+        "text/csv",
+        error_code="csv_parse_error",
+        error_message="CSV could not be parsed",
+        include_exc_detail=True,
+    ),
+    "tsv": _NonHtmlSpec(
+        "csv",
+        "text/tab-separated-values",
+        error_code="csv_parse_error",
+        error_message="CSV could not be parsed",
+        include_exc_detail=True,
+    ),
+    "json": _NonHtmlSpec("json", "application/json"),
+    "xml": _NonHtmlSpec(
         "xml",
-        _effective_mime(response.headers, "application/xml"),
-        raw_source=decode_response_body(response),
-    )
-
-
-def build_text_result(url: str, response: DocumentPayload, proxy: str) -> FetchResult:
-    """Process a plain-text or Markdown response and construct a FetchResult."""
-    doc = process_text(response.content, response.encoding)
-    return build_document_result(
-        url,
-        response,
-        proxy,
-        doc,
-        "text",
-        _effective_mime(response.headers, "text/plain"),
-    )
+        "application/xml",
+        error_code="xml_parse_error",
+        error_message="XML could not be parsed",
+        include_raw_source=True,
+    ),
+    "text": _NonHtmlSpec("text", "text/plain"),
+}
 
 
 def build_non_html_result(
@@ -547,23 +431,42 @@ def build_non_html_result(
     proxy: str,
 ) -> FetchResult | None:
     """Dispatch a classified non-HTML document response to its FetchResult builder."""
-    if kind == "pdf":
-        return build_pdf_result(url, response, proxy)
-    if kind == "docx":
-        return build_docx_result(url, response, proxy)
-    if kind in ("csv", "tsv"):
-        return build_csv_result(
-            url,
-            response,
-            proxy,
-            delimiter="\t" if kind == "tsv" else None,
+    spec = _NON_HTML_SPECS.get(kind)
+    processor = DOCUMENT_PROCESSORS.get(kind)
+    if spec is None or processor is None:
+        return None
+    try:
+        doc = processor(response.content, response.encoding)
+    except MissingOptionalDependency as exc:
+        raise TransportFailure(
+            FetchErrorInfo("missing_dependency", str(exc), False, type(exc).__name__)
+        ) from exc
+    except Exception as exc:
+        if spec.error_code is None:
+            raise
+        message = (
+            f"{spec.error_message}: {exc}"
+            if spec.include_exc_detail
+            else (spec.error_message or str(exc))
         )
-    if kind == "json":
-        return build_json_result(url, response, proxy)
-    if kind == "xml":
-        return build_xml_result(url, response, proxy)
-    if kind == "text":
-        return build_text_result(url, response, proxy)
-    return None
+        raise TransportFailure(
+            FetchErrorInfo(spec.error_code, message, False, type(exc).__name__)
+        ) from exc
+
+    content_type = (
+        spec.fallback_mime
+        if spec.fixed_mime
+        else _effective_mime(response.headers, spec.fallback_mime)
+    )
+    raw_source = decode_response_body(response) if spec.include_raw_source else None
+    return build_document_result(
+        url,
+        response,
+        proxy,
+        doc,
+        spec.method,
+        content_type,
+        raw_source=raw_source,
+    )
 
 

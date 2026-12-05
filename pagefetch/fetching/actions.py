@@ -20,6 +20,26 @@ logger = logging.getLogger("pagefetch.fetching.actions")
 
 _JS_TAG_INTERACTIVE_ELEMENTS = build_js_interactive_tagger()
 
+_SELECTOR_ONLY_METHODS: dict[str, str] = {
+    "click": "click",
+    "check": "check",
+    "uncheck": "uncheck",
+    "hover": "hover",
+    "wait_for_selector": "wait_for_selector",
+}
+_SELECTOR_REQUIRED_ACTIONS: frozenset[str] = frozenset(
+    (*_SELECTOR_ONLY_METHODS, "fill", "type", "select")
+)
+
+
+def _split_selector_value(rest: str) -> tuple[str, str] | None:
+    """Split ``selector=value`` or ``selector:value``, returning ``None`` if no separator exists."""
+    for sep in ("=", ":"):
+        if sep in rest:
+            selector, value = rest.split(sep, 1)
+            return selector.strip(), value.strip()
+    return None
+
 
 def parse_action(spec: str) -> PageAction:
     """Parse shorthand action strings like 'click:#btn', 'fill:#q=hello', 'fill:#user:admin', 'wait:2s'."""
@@ -51,27 +71,14 @@ def parse_action(spec: str) -> PageAction:
         return PageAction(type=action_type, selector=rest, optional=optional)
 
     if action_type in {"fill", "type", "select"}:
-        if "=" in rest:
-            selector, value = rest.split("=", 1)
-        elif ":" in rest:
-            selector, value = rest.split(":", 1)
-        else:
-            selector, value = rest, ""
-        return PageAction(
-            type=action_type, selector=selector.strip(), value=value.strip(), optional=optional
-        )
+        split = _split_selector_value(rest)
+        selector, value = split if split is not None else (rest, "")
+        return PageAction(type=action_type, selector=selector, value=value, optional=optional)
 
     if action_type == "press":
-        if "=" in rest:
-            selector, key = rest.split("=", 1)
-            return PageAction(
-                type=action_type, selector=selector.strip(), value=key.strip(), optional=optional
-            )
-        elif ":" in rest:
-            selector, key = rest.split(":", 1)
-            return PageAction(
-                type=action_type, selector=selector.strip(), value=key.strip(), optional=optional
-            )
+        split = _split_selector_value(rest)
+        if split is not None:
+            return PageAction(type=action_type, selector=split[0], value=split[1], optional=optional)
         return PageAction(type=action_type, selector=None, value=rest, optional=optional)
 
     if action_type in {"wait", "scroll", "evaluate"}:
@@ -170,20 +177,19 @@ async def execute_page_actions(
             action_type = action.type.lower()
             return_value: Any = None
 
-            if action_type == "click":
-                if not target:
-                    raise ValueError("click action requires a selector")
-                await page.click(target, timeout=action_timeout)
+            if action_type in _SELECTOR_REQUIRED_ACTIONS and not target:
+                raise ValueError(f"{action_type} action requires a selector")
+
+            if action_type in _SELECTOR_ONLY_METHODS:
+                await getattr(page, _SELECTOR_ONLY_METHODS[action_type])(
+                    target, timeout=action_timeout
+                )
 
             elif action_type == "fill":
-                if not target:
-                    raise ValueError("fill action requires a selector")
                 val = "" if action.value is None else str(action.value)
                 await page.fill(target, val, timeout=action_timeout)
 
             elif action_type == "type":
-                if not target:
-                    raise ValueError("type action requires a selector")
                 val = "" if action.value is None else str(action.value)
                 if humanize:
                     delay = random.uniform(25, 65)
@@ -199,31 +205,9 @@ async def execute_page_actions(
                     await page.keyboard.press(key)
 
             elif action_type == "select":
-                if not target:
-                    raise ValueError("select action requires a selector")
                 val = action.value
                 options = [str(val)] if isinstance(val, (str, int, float)) else [str(x) for x in val or []]
                 await page.select_option(target, options, timeout=action_timeout)
-
-            elif action_type == "check":
-                if not target:
-                    raise ValueError("check action requires a selector")
-                await page.check(target, timeout=action_timeout)
-
-            elif action_type == "uncheck":
-                if not target:
-                    raise ValueError("uncheck action requires a selector")
-                await page.uncheck(target, timeout=action_timeout)
-
-            elif action_type == "hover":
-                if not target:
-                    raise ValueError("hover action requires a selector")
-                await page.hover(target, timeout=action_timeout)
-
-            elif action_type == "wait_for_selector":
-                if not target:
-                    raise ValueError("wait_for_selector action requires a selector")
-                await page.wait_for_selector(target, timeout=action_timeout)
 
             elif action_type == "wait":
                 val = action.value if action.value is not None else 1.0

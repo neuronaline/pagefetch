@@ -9,6 +9,57 @@ from typing import Any, TypedDict
 
 from ..processing.challenges import JS_IN_PAGE_METRICS_PROBE
 
+JS_UNLOCK_SCROLL_FN = """const unlockScrollRoots = (roots) => {
+    let unlocked = false;
+    for (const root of roots) {
+        if (!root) continue;
+        const st = window.getComputedStyle(root);
+        if (st.overflow === 'hidden' || st.overflowY === 'hidden' || root.style.overflow === 'hidden') {
+            root.style.setProperty('overflow', 'visible', 'important');
+            root.style.setProperty('overflow-y', 'auto', 'important');
+            unlocked = true;
+        }
+    }
+    return unlocked;
+};"""
+
+_JS_CONTROLLED_SCROLL_STEP = f"""() => {{
+    {JS_UNLOCK_SCROLL_FN}
+    unlockScrollRoots([document.documentElement, document.body]);
+    const vp = window.innerHeight || 800;
+    const prevY = window.scrollY || 0;
+    const dom = document.getElementsByTagName('*').length;
+    const step = Math.max(Math.floor(vp * 0.85), 400);
+    window.scrollBy(0, step);
+    const newY = window.scrollY || 0;
+    const newH = Math.max(
+        document.documentElement?.scrollHeight || 0,
+        document.body?.scrollHeight || 0
+    );
+    const atBottom = (newY + vp >= newH - 5) || (newY === prevY && newH <= vp + 5);
+    return {{height: newH, y: newY, viewport: vp, dom, atBottom}};
+}}"""
+
+
+async def await_network_drain(
+    network_activity: Callable[[], tuple[int, float]] | None,
+    *,
+    max_wait: float,
+    deadline: float | None = None,
+    poll_interval: float = 0.06,
+) -> None:
+    """Wait briefly until in-flight network requests drop to zero or the cap expires."""
+    if network_activity is None:
+        return
+    wait_cap = time.monotonic() + max_wait
+    if deadline is not None:
+        wait_cap = min(wait_cap, deadline)
+    while time.monotonic() < wait_cap:
+        active, _ = network_activity()
+        if active <= 0:
+            break
+        await asyncio.sleep(poll_interval)
+
 
 class PageMetrics(TypedDict):
     text: int
@@ -106,41 +157,17 @@ async def controlled_scroll(
     unchanged = 0
     previous_height = 0
     previous_dom = 0
+    limit_reached = True
     for index in range(max_scrolls):
         if deadline is not None and time.monotonic() >= deadline:
-            try:
-                await page.evaluate("() => window.scrollTo(0, 0)")
-            except Exception:
-                pass
-            return True
+            break
         try:
-            metrics = await page.evaluate(
-                """() => {
-                    for (const root of [document.documentElement, document.body]) {
-                        if (!root) continue;
-                        const st = window.getComputedStyle(root);
-                        if (st.overflow === 'hidden' || st.overflowY === 'hidden') {
-                            root.style.setProperty('overflow', 'visible', 'important');
-                            root.style.setProperty('overflow-y', 'auto', 'important');
-                        }
-                    }
-                    const vp = window.innerHeight || 800;
-                    const prevY = window.scrollY || 0;
-                    const dom = document.getElementsByTagName('*').length;
-                    const step = Math.max(Math.floor(vp * 0.85), 400);
-                    window.scrollBy(0, step);
-                    const newY = window.scrollY || 0;
-                    const newH = Math.max(
-                        document.documentElement?.scrollHeight || 0,
-                        document.body?.scrollHeight || 0
-                    );
-                    const atBottom = (newY + vp >= newH - 5) || (newY === prevY && newH <= vp + 5);
-                    return {height: newH, y: newY, viewport: vp, dom, atBottom};
-                }"""
-            )
+            metrics = await page.evaluate(_JS_CONTROLLED_SCROLL_STEP)
         except Exception:
+            limit_reached = False
             break
         if not isinstance(metrics, dict):
+            limit_reached = False
             break
         height = int(metrics.get("height", 0))
         viewport = int(metrics.get("viewport", 800))
@@ -148,25 +175,14 @@ async def controlled_scroll(
         at_bottom = bool(metrics.get("atBottom", False))
 
         if height > max_height:
-            try:
-                await page.evaluate("() => window.scrollTo(0, 0)")
-            except Exception:
-                pass
-            return True
+            break
 
         await asyncio.sleep(sleep_early if index < 4 else sleep_late)
 
         if at_bottom:
             # Allow in-flight lazy-load XHRs triggered at bottom to settle and grow scrollHeight.
             if network_activity is not None:
-                wait_cap = time.monotonic() + 0.8
-                if deadline is not None:
-                    wait_cap = min(wait_cap, deadline)
-                while time.monotonic() < wait_cap:
-                    active, _ = network_activity()
-                    if active <= 0:
-                        break
-                    await asyncio.sleep(0.06)
+                await await_network_drain(network_activity, max_wait=0.8, deadline=deadline)
                 await asyncio.sleep(0.04)
             try:
                 post = await page.evaluate(
@@ -191,11 +207,8 @@ async def controlled_scroll(
             unchanged += 1
             # Short single-viewport documents need only 1 verified bottom check; taller pages verify twice.
             if (height <= viewport + 5 and unchanged >= 1) or unchanged >= 2:
-                try:
-                    await page.evaluate("() => window.scrollTo(0, 0)")
-                except Exception:
-                    pass
-                return False
+                limit_reached = False
+                break
         else:
             unchanged = 0
 
@@ -206,4 +219,4 @@ async def controlled_scroll(
         await page.evaluate("() => window.scrollTo(0, 0)")
     except Exception:
         pass
-    return True
+    return limit_reached
