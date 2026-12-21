@@ -15,7 +15,12 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 
 from .cache import SQLiteCache, build_cache_key
-from .config import VALID_PROXIES, PageFetchConfig, _normalize_headers_input
+from .config import (
+    VALID_PROXIES,
+    PageFetchConfig,
+    _normalize_headers_input,
+    normalize_proxy_country,
+)
 from .constants import BLOCKED_STATUS_CODES, RETRYABLE_STATUS_CODES
 from .cookies import CookiePool, CookieSession, parse_cookie_pool
 from .exceptions import PageFetchError, ProxyConfigurationError, TransportFailure
@@ -354,6 +359,7 @@ class PageFetch:
         screenshot: Literal["none", "viewport", "full"] = "none",
         screenshot_format: Literal["png", "jpeg"] = "png",
         proxy: Literal["none", "custom", "decodo", "byteful"] | None = None,
+        proxy_country: str | None = None,
         headers: dict[str, str] | None = None,
         cookies: Any = None,
         actions: Sequence[PageAction | dict[str, Any] | str] | None = None,
@@ -378,6 +384,7 @@ class PageFetch:
             screenshot=screenshot,
             screenshot_format=screenshot_format,
             proxy=proxy,
+            proxy_country=proxy_country,
             norm_headers=norm_headers,
             per_call_pool=per_call_pool,
             normalized_actions=normalized_actions,
@@ -396,6 +403,7 @@ class PageFetch:
         screenshot: Literal["none", "viewport", "full"] = "none",
         screenshot_format: Literal["png", "jpeg"] = "png",
         proxy: Literal["none", "custom", "decodo", "byteful"] | None = None,
+        proxy_country: str | None = None,
         headers: dict[str, str] | None = None,
         cookies: Any = None,
         actions: Sequence[PageAction | dict[str, Any] | str] | None = None,
@@ -423,6 +431,7 @@ class PageFetch:
                         screenshot=screenshot,
                         screenshot_format=screenshot_format,
                         proxy=proxy,
+                        proxy_country=proxy_country,
                         norm_headers=norm_headers,
                         per_call_pool=shared_call_pool,
                         normalized_actions=normalized_actions,
@@ -461,6 +470,7 @@ class PageFetch:
         screenshot: Literal["none", "viewport", "full"],
         screenshot_format: Literal["png", "jpeg"],
         proxy: Literal["none", "custom", "decodo", "byteful"] | None,
+        proxy_country: str | None,
         norm_headers: dict[str, str] | None,
         per_call_pool: CookiePool | None,
         normalized_actions: list[PageAction] | None,
@@ -470,6 +480,8 @@ class PageFetch:
         cache_ttl: str | int | None,
         raise_on_error: bool | None,
     ) -> FetchResult:
+        if proxy_country is not None:
+            proxy_country = normalize_proxy_country(proxy_country)
         effective_expand = self.config.expand if expand is None else bool(expand)
         selected_proxy = self.config.proxy if proxy is None else proxy
         should_raise = self.config.raise_on_error if raise_on_error is None else raise_on_error
@@ -496,6 +508,8 @@ class PageFetch:
             op_cache_settings["capture_xhr"] = repr(capture_xhr)
         if effective_expand:
             op_cache_settings["expand"] = True
+        if proxy_country is not None:
+            op_cache_settings["proxy_country"] = proxy_country
 
         async def transport(normalized_url: str) -> FetchResult:
             await self._policy.pace(normalized_url)
@@ -506,6 +520,7 @@ class PageFetch:
                 options=fetch_options,
                 cookie_session=cookie_session,
                 structure=structure,
+                proxy_country=proxy_country,
             )
 
         return await self._run_operation(
@@ -528,6 +543,7 @@ class PageFetch:
             "block_level": self.config.block_level,
             "cleaning_level": self.config.cleaning_level,
             "confidence_threshold": self.config.confidence_threshold,
+            "proxy_country": self.config.proxy_country,
         }
         if self.config.headers:
             settings["cfg_headers"] = _mapping_cache_token(self.config.headers, lower_keys=True)
@@ -675,16 +691,21 @@ class PageFetch:
         options: BrowserFetchOptions,
         cookie_session: CookieSession | None = None,
         structure: bool = False,
+        proxy_country: str | None = None,
     ) -> FetchResult:
         """Unified Camoufox browser fetch path."""
-        proxy_settings, fetcher = await self._transports.get_browser_fetcher(proxy, url)
+        proxy_settings, fetcher = await self._transports.get_browser_fetcher(
+            proxy, url, proxy_country=proxy_country
+        )
         active_session = cookie_session or self._make_cookie_session(url)
 
         def _retry_proxy_resolver(attempt: int) -> ProxySettings:
             bump_domain_session(registrable_host(url) or url)
             return ProxySettings(
                 provider=proxy,
-                url=self._transports.resolve_proxy_url(proxy, url, salt=f"r{attempt}"),
+                url=self._transports.resolve_proxy_url(
+                    proxy, url, salt=f"r{attempt}", proxy_country=proxy_country
+                ),
             )
 
         async def _invoke_fetcher(
@@ -814,6 +835,9 @@ class PageFetch:
                 active_session.finalize(success=False, blocked=is_block)
                 result.success = False
                 code = "captcha_detected" if is_waf else ("blocked" if is_block else "http_error")
+                if effective_status == 407 and not is_waf:
+                    # Only an empty 407 reaches here (see _fetch_page_once): the proxy never let a page load.
+                    code = "proxy_error"
                 result.error = (
                     self._build_block_error(
                         code,

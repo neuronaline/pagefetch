@@ -120,7 +120,7 @@ PageFetch defaults to `stealth_level="balanced"` so the browser fingerprint stay
 |---|---|
 | `stealth_level` | One-shot preset: `"balanced"` (default), `"off"`, or `"max"`. Sets `humanize`, `block_level`, `request_pacing`, and `session_rotation` together; explicit values still win. |
 | `humanize` | Add small randomized delays to mimic human interaction. |
-| `block_level` | `"minimal"`, `"balanced"` (default), or `"aggressive"` resource blocking (third-party trackers, fonts, media). |
+| `block_level` | `"minimal"` (default), `"balanced"`, or `"aggressive"` resource blocking (third-party trackers, fonts, media). Requests to the vendor domains in `CHALLENGE_DOMAINS` (Cloudflare, DataDome, PerimeterX/HUMAN, Imperva, …) are never blocked. |
 | `session_rotation` | `"sticky"` reuses one proxy session per domain; `"rotate"` manages fresh sessions within a bounded browser pool. |
 | `request_pacing` | Per-host randomized delay ceiling in seconds (`0.5` in `"balanced"`, `0.0` = none). |
 | `accept_language` | Value sent as the `Accept-Language` header (explicit non-default values override proxy GeoIP locale). |
@@ -225,7 +225,7 @@ config = PageFetchConfig(
     max_content_size=25 * 1024 * 1024,  # Max response body bytes (25 MiB)
     confidence_threshold=0.80, # Min confidence for challenge/completeness checks
     block_images=False,        # Block image loading (False in balanced/max stealth)
-    block_level="balanced",    # "minimal" | "balanced" | "aggressive"
+    block_level="minimal",     # "minimal" | "balanced" | "aggressive"
     accept_language="en-US,en;q=0.5",  # Accept-Language header
     humanize=True,             # Add randomized delays to mimic human interaction
     session_rotation="sticky", # "sticky" | "rotate" proxy session strategy
@@ -383,6 +383,7 @@ pagefetch https://example.com --debug
 |---|---|
 | `input` (positional) | A single URL or path to a text file containing URLs (optional when `--clear-cache` is used) |
 | `--proxy {none,custom,decodo,byteful}` | `proxy` |
+| `--proxy-country CC` | `proxy_country` (two-letter ISO code or `any`) |
 | `--concurrency N` | `concurrency` |
 | `--timeout SECONDS` | `timeout` |
 | `--retries N` | `retries` |
@@ -497,6 +498,7 @@ Non-HTML content is captured directly from inline browser responses or native at
 |---|---|---|---|
 | `proxy` | `str` | `"none"` | Proxy provider: `"none"`, `"custom"` (any HTTP/HTTPS/SOCKS5/SOCKS5H), `"decodo"`, or `"byteful"` |
 | `proxy_url` | `str \| None` | `None` | Optional full proxy URL for `proxy`; overrides the provider's `*_PROXY_URL` env var when set |
+| `proxy_country` | `str` | `"us"` | Residential exit country when the target has no ccTLD and `PROXY_COUNTRY` is unset: two-letter ISO code or `"any"` (random pool). Also a per-call argument on `fetch()` / `fetch_many()` |
 | `cleaning_level` | `str` | `"standard"` | DOM cleaning level: `"minimal"`, `"standard"`, or `"maximum"` |
 | `concurrency` | `int` | `4` | Maximum concurrent browser contexts |
 | `cache_enabled` | `bool` | `True` | Enable SQLite disk cache |
@@ -507,7 +509,7 @@ Non-HTML content is captured directly from inline browser responses or native at
 | `max_content_size` | `int` | `25 MiB` | Maximum response body in bytes |
 | `confidence_threshold` | `float` | `0.80` | Minimum confidence score for challenge/completeness scoring |
 | `block_images` | `bool` | `False`* | Block image loading in browser mode (*defaults to `False` in `balanced`/`max` stealth, `True` in `off`) |
-| `block_level` | `str` | `"balanced"` | Resource blocking: `"minimal"`, `"balanced"`, or `"aggressive"` |
+| `block_level` | `str` | `"minimal"` | Resource blocking: `"minimal"`, `"balanced"`, or `"aggressive"` |
 | `accept_language` | `str` | `"en-US,en;q=0.5"` | Value sent in `Accept-Language` header (explicit non-default values override proxy GeoIP locale) |
 | `humanize` | `bool` | `True` | Add randomized delays mimicking human interactions |
 | `session_rotation` | `str` | `"sticky"` | `"sticky"` or `"rotate"` proxy session rotation |

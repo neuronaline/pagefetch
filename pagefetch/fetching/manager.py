@@ -79,7 +79,9 @@ class TransportManager:
         except Exception as exc:  # noqa: BLE001 — best-effort cleanup
             logger.warning("resource cleanup failed: %s", type(exc).__name__)
 
-    def resolve_proxy_url(self, provider: str, url: str, salt: str = "") -> str | None:
+    def resolve_proxy_url(
+        self, provider: str, url: str, salt: str = "", proxy_country: str | None = None
+    ) -> str | None:
         """Return the per-request proxy URL for *provider* under current rotation policy."""
         if provider == "none":
             return None
@@ -103,7 +105,9 @@ class TransportManager:
             logger.debug("Bypassing residential proxy for government/restricted target: %s", url)
             return None
         domain = registrable_host(url) or url
-        country = infer_target_country(url)
+        country = infer_target_country(
+            url, per_call=proxy_country, default=self.config.proxy_country
+        )
         session_id = (
             make_random_session()
             if self.config.session_rotation == "rotate"
@@ -131,9 +135,10 @@ class TransportManager:
         provider: str,
         url: str,
         salt: str = "",
+        proxy_country: str | None = None,
     ) -> tuple[ProxySettings, BrowserFetcher]:
         """Return ``(ProxySettings, BrowserFetcher)`` for *provider*, initializing lazily."""
-        proxy_url = self.resolve_proxy_url(provider, url, salt=salt)
+        proxy_url = self.resolve_proxy_url(provider, url, salt=salt, proxy_country=proxy_country)
         # Bypassed targets (.gov/.mil) must use the direct browser process rather
         # than inheriting a proxied BrowserFetcher's global browser proxy config.
         fetcher_key = provider if proxy_url else "none"

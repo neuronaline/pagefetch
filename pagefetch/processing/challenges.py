@@ -151,6 +151,12 @@ PASSIVE_CAPTCHA_WIDGET_SELECTORS: tuple[str, ...] = (
     ".h-captcha",
 )
 
+# Interstitial-only signals: they mark a full-page challenge, so they count regardless of body-text
+# length (branded Cloudflare pages carry >600 chars of text). Embeddable widgets stay length-guarded.
+INTERSTITIAL_TITLE_PHRASES: tuple[str, ...] = ("just a moment", "attention required", "security check")
+INTERSTITIAL_DOM_SELECTORS: tuple[str, ...] = ("#challenge-running", "#challenge-stage")
+INTERSTITIAL_WINDOW_GLOBALS: tuple[str, ...] = ("_cf_chl_opt",)
+
 EXPANDER_CHALLENGE_GUARD_SELECTOR: str = ", ".join(
     dict.fromkeys((*ACTIVE_CHALLENGE_SELECTORS, *PASSIVE_CAPTCHA_WIDGET_SELECTORS))
 )
@@ -229,7 +235,13 @@ CHALLENGE_DOMAINS: frozenset[str] = frozenset(
         "arkoselabs.com",
         "funcaptcha.com",
         "datadome.co",
+        "captcha-delivery.com",
         "perimeterx.net",
+        "px-cdn.net",
+        "px-cloud.net",
+        "pxchk.net",
+        "px-client.net",
+        "humansecurity.com",
         "kasada.io",
         "geetest.com",
         "imperva.com",
@@ -392,6 +404,9 @@ def _build_js_in_page_metrics_probe() -> str:
     selector_literal = json.dumps(", ".join(ACTIVE_CHALLENGE_SELECTORS))
     pow_tokens_literal = json.dumps(POW_SCRIPT_TOKENS)
     phrases_literal = json.dumps(IN_PAGE_METRIC_PHRASES, ensure_ascii=False)
+    interstitial_titles_literal = json.dumps(INTERSTITIAL_TITLE_PHRASES)
+    interstitial_dom_literal = json.dumps(", ".join(INTERSTITIAL_DOM_SELECTORS))
+    interstitial_globals_literal = json.dumps(INTERSTITIAL_WINDOW_GLOBALS)
     return f"""() => {{
     const body = document.body;
     const bodyText = (body?.innerText || '').length;
@@ -425,13 +440,19 @@ def _build_js_in_page_metrics_probe() -> str:
     const patterns = {phrases_literal};
     const hasChallengeText = patterns.some(p => lowered.includes(p) || title.includes(p));
     const effectiveText = bodyHidden ? 0 : bodyText;
-    const challenge = (
+    const interstitialTitles = {interstitial_titles_literal};
+    const interstitialGlobals = {interstitial_globals_literal};
+    const interstitial = (
+        interstitialTitles.some(p => title.includes(p)) ||
+        !!document.querySelector({interstitial_dom_literal}) ||
+        interstitialGlobals.some(g => typeof window[g] !== 'undefined')
+    );
+    const challenge = interstitial || ((
         hasChallengeDom ||
         hasChallengeScript ||
         hasChallengeText ||
-        isHostnameTitle ||
-        title.includes('challenge')
-    ) && effectiveText < 600;
+        isHostnameTitle
+    ) && effectiveText < 600);
     return {{text: effectiveText, mainText: bodyHidden ? 0 : mainText, challenge}};
 }}"""
 

@@ -87,6 +87,20 @@ async def in_page_metrics(page: Any) -> PageMetrics:
     )
 
 
+async def navigation_response_status(page: Any) -> int | None:
+    """Return the page's own HTTP status from Navigation Timing (proxy-auth 407 is not the page)."""
+    try:
+        status = await page.evaluate(
+            "() => { const e = performance.getEntriesByType('navigation')[0]; "
+            "return e ? e.responseStatus : null; }"
+        )
+    except Exception:
+        return None
+    if isinstance(status, bool) or not isinstance(status, int | float) or status <= 0:
+        return None
+    return int(status)
+
+
 async def wait_for_stability(
     page: Any,
     *,

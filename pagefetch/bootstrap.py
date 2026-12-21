@@ -28,7 +28,7 @@ _FETCH_TIMEOUT = 300
 # with ``dependencies`` in ``pyproject.toml``. ``pip install`` runs arbitrary
 # PyPI-provided code in the host Python environment with full user privileges;
 # automatic installation is disabled by default.
-_CAMOUFOX_SPEC = "camoufox[geoip]>=0.5.6,<1"
+_CAMOUFOX_SPEC = "camoufox[geoip]>=0.5.11,<1"
 
 
 def ensure_runtime_requirements(
@@ -40,6 +40,8 @@ def ensure_runtime_requirements(
     missing: list[str] = []
     if needs_browser and importlib.util.find_spec("camoufox") is None:
         missing.append("browser support: pip install 'camoufox[geoip]'")
+    if needs_browser and importlib.util.find_spec("maxminddb") is None:
+        logger.warning("camoufox[geoip] is missing: proxied browser fetches will not match timezone/locale to the exit IP.")
     if needs_pdf and importlib.util.find_spec("pypdf") is None:
         missing.append("PDF support: pip install pypdf")
     if missing:
@@ -90,8 +92,8 @@ def _run_command(command: list[str], *, timeout: int) -> subprocess.CompletedPro
 def _install_browser_sync() -> None:
     """Install the Camoufox package and binary, raising actionable failures."""
     with _BOOTSTRAP_LOCK:
-        if importlib.util.find_spec("camoufox") is None:
-            logger.info("camoufox not found; installing Camoufox ...")
+        if importlib.util.find_spec("camoufox") is None or importlib.util.find_spec("maxminddb") is None:
+            logger.info("camoufox or its geoip extra not found; installing Camoufox ...")
             try:
                 result = _run_command(
                     [*_get_pip_command(), _CAMOUFOX_SPEC], timeout=_INSTALL_TIMEOUT
@@ -106,6 +108,8 @@ def _install_browser_sync() -> None:
             importlib.invalidate_caches()
             if importlib.util.find_spec("camoufox") is None:
                 raise RuntimeBootstrapError("Camoufox is not importable after installation.")
+            if importlib.util.find_spec("maxminddb") is None:
+                logger.warning("camoufox[geoip] is still missing; proxied fetches will carry a geoip warning.")
 
         if _has_camoufox_binary():
             return

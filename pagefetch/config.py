@@ -34,7 +34,7 @@ _STEALTH_PRESETS: dict[str, dict[str, object]] = {
     },
     "balanced": {
         "humanize": True,
-        "block_level": "balanced",
+        "block_level": "minimal",
         "request_pacing": 0.5,
         "session_rotation": "sticky",
     },
@@ -125,6 +125,18 @@ def _validate_enum(value: Any, valid: frozenset[str], name: str) -> None:
         raise ValueError(f"{name} must be one of {sorted(valid)}")
 
 
+def normalize_proxy_country(value: Any) -> str:
+    """Return a proxy exit country as a lowercase ISO code, or ``any`` (provider's random pool)."""
+    if not isinstance(value, str):
+        raise ValueError("proxy_country must be a two-letter ISO country code or 'any'")
+    code = value.strip().lower()
+    if code == "uk":
+        return "gb"
+    if code == "any" or (len(code) == 2 and code.isascii() and code.isalpha()):
+        return code
+    raise ValueError("proxy_country must be a two-letter ISO country code or 'any'")
+
+
 def _normalize_path_field(value: Any, name: str, *, default: Path | None = None) -> Path | None:
     if value is None:
         return default
@@ -198,6 +210,8 @@ class PageFetchConfig:
     proxy: Literal["none", "custom", "decodo", "byteful"] = "none"
     # Full proxy URL for ``proxy``; overrides the provider's ``*_PROXY_URL`` env var when set.
     proxy_url: str | None = field(default=None, repr=False)
+    # Exit country when the target has no ccTLD and no PROXY_COUNTRY env override; "any" = random pool.
+    proxy_country: str = "us"
     cleaning_level: Literal["minimal", "standard", "maximum"] = "standard"
     concurrency: int = 4
     cache_enabled: bool = True
@@ -243,6 +257,7 @@ class PageFetchConfig:
             if not isinstance(self.proxy_url, str):
                 raise ValueError("proxy_url must be a string or None")
             object.__setattr__(self, "proxy_url", self.proxy_url.strip() or None)
+        object.__setattr__(self, "proxy_country", normalize_proxy_country(self.proxy_country))
         _validate_enum(self.cleaning_level, VALID_CLEANING_LEVELS, "cleaning_level")
         _validate_enum(self.stealth_level, VALID_STEALTH_LEVELS, "stealth_level")
 

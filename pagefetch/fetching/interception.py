@@ -109,7 +109,7 @@ class PageNetworkTracker:
         self._has_proxy = has_proxy
         self._capture_xhr = capture_xhr
         self._block_level = block_level
-        blocked = set(BLOCK_LEVEL_SETS.get(block_level, BLOCK_LEVEL_SETS["balanced"]))
+        blocked = set(BLOCK_LEVEL_SETS.get(block_level, BLOCK_LEVEL_SETS["minimal"]))
         if not block_images or screenshot:
             blocked.discard("image")
         self._blocked_types = frozenset(blocked)
@@ -233,8 +233,10 @@ class PageNetworkTracker:
         try:
             req = getattr(resp, "request", None)
             if req and req.resource_type == "document":
+                # 407 is the proxy-auth handshake, not the page; the real status comes from Navigation Timing.
                 if (
                     getattr(resp, "frame", None) == self._page.main_frame
+                    and resp.status != 407
                     and not (300 <= resp.status < 400)
                 ):
                     self.last_document_status = resp.status

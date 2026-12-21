@@ -88,20 +88,14 @@ def doc_status_and_headers(
     response: Any,
 ) -> tuple[int | None, dict[str, str] | None]:
     """Resolve the active document HTTP status and headers from *tracker* or *response*."""
-    status = (
-        tracker.last_document_status
-        if tracker.last_document_status is not None
-        else (response.status if response else None)
-    )
-    headers = (
-        tracker.last_document_headers
-        if tracker.last_document_headers is not None
-        else (
-            dict(response.headers)
-            if response and isinstance(getattr(response, "headers", None), dict)
-            else None
-        )
-    )
+    response_status = response.status if response else None
+    status = tracker.last_document_status if tracker.last_document_status is not None else response_status
+    if status == 407:
+        # A proxy-auth handshake answer is not the page: never report it as the document status.
+        return None, None
+    headers = tracker.last_document_headers
+    if headers is None and response_status != 407 and isinstance(getattr(response, "headers", None), dict):
+        headers = dict(response.headers)
     return status, headers
 
 

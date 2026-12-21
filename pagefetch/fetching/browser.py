@@ -50,8 +50,21 @@ from .expander import (
     neutralize_overlays_and_unlock_scroll,
 )
 from .interception import PageNetworkTracker
-from .readiness import controlled_scroll, in_page_metrics, wait_for_stability
-from .runtime import BrowserRuntime
+from .readiness import (
+    controlled_scroll,
+    in_page_metrics,
+    navigation_response_status,
+    wait_for_stability,
+)
+from .runtime import GEOIP_MISSING_WARNING, BrowserRuntime, geoip_available
+
+# Passive clearance window for a detected challenge. Observed clear times: 3.8–5.9 s direct,
+# 9.4–12.2 s via residential proxy; a real browser clears these without interaction.
+_PASSIVE_CHALLENGE_CAP = 20.0
+# Non-final attempts must also fit goto, the stability waits and headroom around the window.
+_ATTEMPT_OVERHEAD = 13.0
+# A retry shorter than this cannot load a page; keep the result already fetched instead.
+_MIN_RETRY_BUDGET = 10.0
 
 logger = logging.getLogger("pagefetch.fetching.browser")
 
@@ -125,6 +138,7 @@ class BrowserFetcher:
         proxy_tokens = (
             "err_tunnel_connection_failed",
             "ns_error_proxy_forbidden",
+            "ns_error_proxy_connection_refused",
             "err_proxy_connection_failed",
             "proxy connection refused",
             "proxy error",
@@ -197,7 +211,11 @@ class BrowserFetcher:
                         if attempt < cfg.retries:
                             attempt_timeout = min(
                                 remaining,
-                                max(15.0, (cfg.timeout / (cfg.retries + 1)) * 1.6),
+                                max(
+                                    15.0,
+                                    (cfg.timeout / (cfg.retries + 1)) * 1.6,
+                                    _PASSIVE_CHALLENGE_CAP + _ATTEMPT_OVERHEAD,
+                                ),
                             )
                         else:
                             attempt_timeout = remaining
@@ -266,6 +284,8 @@ class BrowserFetcher:
                         # A decoupled solver call may legitimately exceed total_deadline;
                         # never discard a post-solve result by raising browser_timeout.
                         if solver_attempted and time.monotonic() >= total_deadline:
+                            return result
+                        if total_deadline - time.monotonic() < _MIN_RETRY_BUDGET:
                             return result
                         if cookie_rotator is not None and (is_site_block or report.challenge):
                             prev_id = active_cookie_profile.id if active_cookie_profile is not None else None
@@ -461,13 +481,22 @@ class BrowserFetcher:
             pass
         return False
 
+    @staticmethod
+    async def _html_challenge(page: Any, probe: Any) -> bool:
+        """HTML verdict for challenges the in-page probe misses; only low-text pages are parsed."""
+        if probe["text"] >= 600:
+            return False
+        try:
+            return analyze_html(await page.content()).challenge
+        except Exception:
+            return False
+
     async def _wait_initial_readiness(
         self,
         page: Any,
         tracker: PageNetworkTracker,
         *,
         page_deadline: float | None = None,
-        allow_solver: bool = False,
     ) -> tuple[bool, bool]:
         """Wait for initial DOM stability and passive challenge resolution."""
         timeout = self.config.timeout
@@ -481,11 +510,11 @@ class BrowserFetcher:
         )
 
         probe = await in_page_metrics(page)
-        if probe["challenge"]:
-            challenge_timeout = min(15.0, timeout / 2)
-            if allow_solver:
-                # Allow passive JS/click clearance (~5s) before handing off to active solver.
-                challenge_timeout = min(challenge_timeout, 5.0)
+        # A challenge without interstitial markers is still a challenge: the retry decision
+        # downstream uses the HTML verdict, so the passive window must use the same verdict.
+        html_verdict = not probe["challenge"] and await self._html_challenge(page, probe)
+        if probe["challenge"] or html_verdict:
+            challenge_timeout = _PASSIVE_CHALLENGE_CAP
             if page_deadline is not None:
                 # Preserve headroom so the outer navigation timeout does not fire
                 # before returning an unresolved challenge to the solver stage.
@@ -502,7 +531,10 @@ class BrowserFetcher:
                 if not clicked_interstitial and (time.monotonic() - challenge_started) >= 2.0:
                     clicked_interstitial = await self._try_resolve_interstitial(page)
                 probe = await in_page_metrics(page)
-                if not probe["challenge"]:
+                active = probe["challenge"] or (
+                    html_verdict and await self._html_challenge(page, probe)
+                )
+                if not active:
                     if probe["text"] > 0 or probe["main_text"] > 0:
                         break
                     empty_non_challenge_polls += 1
@@ -520,7 +552,7 @@ class BrowserFetcher:
                 network_activity=tracker.activity,
             )
             probe = await in_page_metrics(page)
-            if probe["challenge"]:
+            if probe["challenge"] or (html_verdict and await self._html_challenge(page, probe)):
                 return True, True
 
         weak_main = probe["text"] < 800 and probe["main_text"] < 300
@@ -534,14 +566,18 @@ class BrowserFetcher:
         has_auth_proxy: bool,
         goto_timeout_ms: int,
     ) -> Any:
+        # Only the proxy-auth handshake is serialized; the DOM wait runs outside the lock.
+        # Both waits share one budget: the DOM wait gets only what commit did not use.
+        started = time.monotonic()
         if has_auth_proxy:
             async with self._proxy_nav_lock:
-                return await page.goto(
-                    url, wait_until="domcontentloaded", timeout=goto_timeout_ms
-                )
-        return await page.goto(
-            url, wait_until="domcontentloaded", timeout=goto_timeout_ms
-        )
+                started = time.monotonic()
+                response = await page.goto(url, wait_until="commit", timeout=goto_timeout_ms)
+        else:
+            response = await page.goto(url, wait_until="commit", timeout=goto_timeout_ms)
+        remaining_ms = max(1, int(goto_timeout_ms - (time.monotonic() - started) * 1000))
+        await page.wait_for_load_state("domcontentloaded", timeout=remaining_ms)
+        return response
 
     @staticmethod
     def _check_tracker_abort(tracker: PageNetworkTracker) -> None:
@@ -570,7 +606,6 @@ class BrowserFetcher:
         *,
         has_auth_proxy: bool,
         page_deadline: float,
-        allow_solver: bool = False,
     ) -> tuple[Any, bool, bool, bool]:
         rem_ms = max(5000.0, (page_deadline - time.monotonic()) * 1000)
         goto_timeout_ms = int(min(self.config.timeout * 1000, rem_ms))
@@ -606,6 +641,11 @@ class BrowserFetcher:
             raise
 
         doc_status, doc_headers = doc_status_and_headers(tracker, response)
+        if doc_status is None:
+            # Proxy-auth 407 hides the page's real status; Navigation Timing has it.
+            nav_status = await navigation_response_status(page)
+            if nav_status is not None:
+                tracker.last_document_status = doc_status = nav_status
         ct_raw = header_value(doc_headers, "content-type")
         cd_raw = header_value(doc_headers, "content-disposition")
         page_url = page.url if is_http_url(getattr(page, "url", None)) else None
@@ -623,7 +663,6 @@ class BrowserFetcher:
             page,
             tracker,
             page_deadline=page_deadline,
-            allow_solver=allow_solver,
         )
         return response, unresolved_challenge, weak_main, False
 
@@ -876,6 +915,8 @@ class BrowserFetcher:
         cfg = self.config
         warnings: list[str] = []
         effective_proxy = proxy if proxy is not None else self.proxy
+        if effective_proxy is not None and effective_proxy.url and not geoip_available():
+            warnings.append(GEOIP_MISSING_WARNING)
         page_deadline = time.monotonic() + page_timeout
         tracker_ref: PageNetworkTracker | None = None
         try:
@@ -896,7 +937,6 @@ class BrowserFetcher:
                             url,
                             has_auth_proxy=has_auth_proxy,
                             page_deadline=page_deadline,
-                            allow_solver=allow_solver,
                         )
                     )
                     self._check_tracker_abort(tracker)
@@ -1012,6 +1052,13 @@ class BrowserFetcher:
                         final_status, final_headers = outcome.snapshot_status, outcome.snapshot_headers
                     else:
                         final_status, final_headers = doc_status_and_headers(tracker, response)
+                    if final_status is None and getattr(response, "status", None) == 407:
+                        # Proxy auth failed and no page loaded: keep 407 so the client reports a proxy error.
+                        _page_soup = BeautifulSoup(outcome.html, "lxml")
+                        for _tag in _page_soup(["script", "style"]):
+                            _tag.decompose()
+                        if not _page_soup.get_text(" ", strip=True):
+                            final_status = 407
                     # When a challenge clears in-place via AJAX without a document reload,
                     # clear stale pre-solve challenge status/WAF headers so downstream checks
                     # do not misclassify the unlocked DOM as still blocked.

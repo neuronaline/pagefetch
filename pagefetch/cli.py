@@ -51,6 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="Proxy provider: none | custom (HTTP/HTTPS/SOCKS5 via CUSTOM_PROXY_URL) | decodo | byteful",
     )
+    parser.add_argument(
+        "--proxy-country",
+        default=argparse.SUPPRESS,
+        help="Proxy exit country when the target has no ccTLD: two-letter ISO code or 'any' (default: us)",
+    )
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument("--include-html", action="store_true")
     parser.add_argument(
@@ -88,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--block-level",
         choices=sorted(VALID_BLOCK_LEVELS),
         default=argparse.SUPPRESS,
-        help="Resource blocking aggressiveness (default: balanced)",
+        help="Resource blocking aggressiveness (default: minimal)",
     )
     parser.add_argument(
         "--accept-language",

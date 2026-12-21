@@ -95,23 +95,40 @@ def is_government_or_restricted_target(url_or_hostname: str) -> bool:
 def _detect_env_country() -> str | None:
     """Return an explicit two-letter ISO country code from environment variables if set."""
     env_country = (os.getenv("PROXY_COUNTRY") or os.getenv("DEFAULT_COUNTRY") or "").strip().lower()
-    if len(env_country) == 2 and env_country.isalpha():
-        return env_country
+    if env_country == "any":
+        return "any"
+    if len(env_country) == 2 and env_country.isascii() and env_country.isalpha():
+        return "gb" if env_country == "uk" else env_country
     return None
 
 
-def infer_target_country(url: str) -> str | None:
-    """Infer a two-letter ISO country code from *url* or environment variables."""
-    env_override = _detect_env_country()
-    if env_override:
-        return env_override
+def infer_target_country(
+    url: str,
+    *,
+    per_call: str | None = None,
+    default: str | None = None,
+) -> str | None:
+    """Pick the proxy exit country: per-call value, env override, target ccTLD, then *default*.
+
+    ``any`` resolves to None, which lets the provider choose from its random pool.
+    """
+    chosen = per_call or _detect_env_country() or _target_cctld(url) or default
+    if chosen is None:
+        return None
+    code = chosen.strip().lower()
+    if code == "any":
+        return None
+    return "gb" if code == "uk" else code
+
+
+def _target_cctld(url: str) -> str | None:
     parsed = urlsplit(url)
     hostname = (parsed.hostname or url).lower().strip(".")
     if hostname:
         parts = hostname.split(".")
         if len(parts) >= 2:
             tld = parts[-1]
-            if len(tld) == 2 and tld.isalpha() and tld not in _GENERIC_CCTLD_EXCLUSIONS:
+            if len(tld) == 2 and tld.isascii() and tld.isalpha() and tld not in _GENERIC_CCTLD_EXCLUSIONS:
                 return "gb" if tld == "uk" else tld
     return None
 

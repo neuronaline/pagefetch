@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import importlib.util
 import logging
 import os
 import sys
@@ -19,6 +18,25 @@ from ..solver.providers import SolverChain
 from .virtual_display import XvfbDisplay, XvfbLaunchError, XvfbNotFound
 
 logger = logging.getLogger("pagefetch.fetching.browser")
+
+GEOIP_MISSING_WARNING = (
+    "Proxy active but camoufox[geoip] is missing; browser timezone/locale do not match the proxy exit. "
+    "Install: pip install 'camoufox[geoip]'"
+)
+
+
+def geoip_available() -> bool:
+    """Return True when Camoufox can apply GeoIP: it enables GeoIP only if ``maxminddb`` imports.
+
+    The camoufox 0.5.11 alias cannot resolve ``camoufox.geolocation``, so this mirrors the
+    gate Camoufox itself uses rather than calling its ``geoip_allowed`` helper.
+    """
+    try:
+        import maxminddb  # noqa: F401
+    except Exception:
+        return False
+    return True
+
 
 # Pre-connection Gecko PAC policy blocking loopback, RFC1918, link-local/metadata,
 # CGNAT, multicast/reserved literals, and DNS-rebinding targets on all requests
@@ -219,8 +237,10 @@ class BrowserRuntime:
             "block_webrtc": not has_proxy,
             "locale": primary_locale,
         }
-        has_geoip = bool(importlib.util.find_spec("maxminddb"))
+        has_geoip = geoip_available()
         if has_proxy and effective_proxy is not None:
+            if not has_geoip:
+                logger.warning(GEOIP_MISSING_WARNING)
             options["geoip"] = has_geoip and not custom_lang
             browser_proxy = effective_proxy.browser_config()
             if browser_proxy:
@@ -243,6 +263,9 @@ class BrowserRuntime:
             options["main_world_eval"] = True
         if host_os is not None:
             options["os"] = host_os
+        # camoufox 0.5.11+ (camoucat engine) turns canvas noise on when the claimed GPU differs
+        # from the host's; keep the stock canvas that pagefetch was measured with.
+        options["canvas_noise"] = False
         browser_env = dict(os.environ)
         if use_xvfb and self._xvfb is not None:
             browser_env["DISPLAY"] = self._xvfb.display
@@ -328,6 +351,17 @@ class BrowserRuntime:
                         pass
                 if not isinstance(exc, Exception):
                     raise
+                if type(exc).__name__ == "InvalidIP":
+                    # Camoufox's geoip lookup of the exit IP runs through the proxy: a 407 or a dead
+                    # proxy fails here, so report a non-retryable proxy error instead of a launch error.
+                    raise TransportFailure(
+                        FetchErrorInfo(
+                            "proxy_error",
+                            "browser proxy did not return an exit IP (check proxy credentials and reachability)",
+                            False,
+                            type(exc).__name__,
+                        )
+                    ) from exc
                 raise TransportFailure(
                     FetchErrorInfo(
                         "browser_launch_error",
