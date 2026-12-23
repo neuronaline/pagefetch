@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import copy as _copy
 import re
+import secrets
+from collections.abc import Callable
 from typing import Literal
 
 from bs4 import BeautifulSoup, NavigableString, Tag
@@ -112,6 +114,83 @@ JS_NOTICE_PHRASES: tuple[str, ...] = (
 )
 _CONTENT_SLOTS = frozenset({"contents", "content", "main", "body", "article"})
 _EDITORIAL_TAGS = ("p", "article", "section", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol")
+
+
+_HIDDEN_PHRASES = ("[hidden:", "]", "[Hidden on the page]", "[End of hidden text]")
+# The same phrases written by the page itself, which could end a hidden block early.
+_FORGED_PHRASE_RE = re.compile(
+    r"\\?\[(?=(?:[^\w\[\]]|_)*(?:hidden\s*:|hidden[\W_]+on[\W_]+the[\W_]+page|end[\W_]+of[\W_]+hidden[\W_]+text))",
+    re.IGNORECASE,
+)
+_INLINE_MARK_TAGS = frozenset(
+    "a abbr b bdi bdo button cite code del dfn em font i ins kbd label mark q s samp small span strong "
+    "sub sup time u var".split()
+)
+# Blocks that cannot hold a paragraph of their own, or are one: the marks join their text.
+_TEXT_FRAMED_TAGS = frozenset(
+    "p li tr td th tbody thead tfoot dt dd caption figcaption summary h1 h2 h3 h4 h5 h6".split()
+)
+
+
+def apply_hidden_text(soup: BeautifulSoup, mode: str) -> Callable[[str], str]:
+    """Frame (``mark``) or remove (``drop``) the blocks the page script reported as hidden.
+
+    The frames are random tokens until the returned function finishes the rendered output: only there
+    can a phrase the page split across tags be told from a real one.
+    """
+    key = secrets.token_hex(8)
+    tokens = [f"pf{key}n{index}" for index in range(len(_HIDDEN_PHRASES))]
+    inline_start, inline_end, block_start, block_end = tokens
+
+    for tag in soup.find_all(attrs={"data-pf-hidden": True}):
+        if tag.decomposed:
+            continue
+        del tag["data-pf-hidden"]
+        if not tag.get_text(strip=True):
+            continue
+        if mode == "drop":
+            tag.decompose()
+        elif tag.name == "a":
+            tag.insert_before(f"{inline_start} ")
+            tag.insert_after(inline_end)
+        elif tag.name in _INLINE_MARK_TAGS:
+            _frame_text(tag, f"{inline_start} ", inline_end)
+        elif tag.name in _TEXT_FRAMED_TAGS:
+            _frame_text(tag, f"{block_start} ", f" {block_end}")
+        else:
+            _frame_block(soup, tag, block_start, block_end)
+
+    def finish(rendered: str) -> str:
+        rendered = _FORGED_PHRASE_RE.sub("(", rendered)
+        for token, phrase in zip(tokens, _HIDDEN_PHRASES, strict=True):
+            rendered = rendered.replace(token, phrase)
+        return rendered
+
+    return finish
+
+
+def _frame_text(tag: Tag, start: str, end: str) -> None:
+    """Put *start* and *end* onto the first and last text inside *tag*."""
+    strings = [s for s in tag.find_all(string=True) if type(s) is NavigableString and s.strip()]
+    if not strings:
+        return
+    if len(strings) == 1:
+        strings[0].replace_with(f"{start}{strings[0].strip()}{end}")
+        return
+    strings[0].replace_with(f"{start}{strings[0].lstrip()}")
+    strings[-1].replace_with(f"{strings[-1].rstrip()}{end}")
+
+
+def _frame_block(soup: BeautifulSoup, tag: Tag, start: str, end: str) -> None:
+    """Put *start* and *end* around *tag* as paragraphs of their own."""
+    before, after = soup.new_tag("p"), soup.new_tag("p")
+    before.string, after.string = start, end
+    if tag.name in {"table", "ul", "ol", "dl", "pre"}:
+        tag.insert_before(before)
+        tag.insert_after(after)
+    else:
+        tag.insert(0, before)
+        tag.append(after)
 
 
 def is_hidden_tag(tag: Tag) -> bool:

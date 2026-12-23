@@ -27,7 +27,7 @@ INTERNAL_EXPANSION_ATTRS: frozenset[str] = frozenset(
 
 SECTION_META_ATTRS: frozenset[str] = frozenset({"data-pf-section", "data-pf-section-title"})
 
-_TAB_PANEL_CLASS_RE = re.compile(
+TAB_PANEL_CLASS_RE = re.compile(
     r"(?:^|[-_\s])(tab[-_]?pane|tab[-_]?panel|ant-tabs-tabpane)(?:$|[-_\s])",
     re.IGNORECASE,
 )
@@ -65,7 +65,7 @@ def is_tab_panel_tag(tag: Tag) -> bool:
         classes = ""
     else:
         classes = str(raw_cls)
-    return bool(_TAB_PANEL_CLASS_RE.search(classes))
+    return bool(TAB_PANEL_CLASS_RE.search(classes))
 
 
 def unhide_tag(tag: Tag) -> None:
@@ -238,6 +238,14 @@ def prepare_expanded_dom(
         anchor, widget, is_panel_group = group_targets[group_id]
         first = group_sections[0]
 
+        # Panels replaced by a captured copy leave first, so their text does not count as present.
+        for sec in group_sections[1:]:
+            if sec.controls_id:
+                ctrl_el = soup.find(id=sec.controls_id)
+                if isinstance(ctrl_el, Tag) and ctrl_el is not anchor:
+                    if anchor is None or (anchor not in ctrl_el.parents and ctrl_el not in anchor.parents):
+                        ctrl_el.decompose()
+
         # Collect visible static content fingerprints before pruning hidden static panels
         # so dynamically captured duplicates are skipped rather than appended twice.
         existing_fps: set[str] = set()
@@ -262,13 +270,6 @@ def prepare_expanded_dom(
                     sib_fp = fingerprint_text(sib.get_text(" ", strip=True))
                     if sib_fp:
                         existing_fps.add(sib_fp)
-
-        for sec in group_sections[1:]:
-            if sec.controls_id:
-                ctrl_el = soup.find(id=sec.controls_id)
-                if isinstance(ctrl_el, Tag) and ctrl_el is not anchor:
-                    if anchor is None or (anchor not in ctrl_el.parents and ctrl_el not in anchor.parents):
-                        ctrl_el.decompose()
 
         if anchor is not None and is_panel_group:
             anchor["data-pf-section"] = first.kind

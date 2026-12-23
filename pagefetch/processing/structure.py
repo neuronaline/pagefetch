@@ -23,6 +23,7 @@ from bs4 import BeautifulSoup, Comment, Doctype, Tag
 from ..models import (
     InlineScript,
     InlineStylesheet,
+    InteractiveElement,
     PageStructure,
     ScriptInfo,
     StructureNode,
@@ -39,6 +40,7 @@ _DEFAULT_TEXT_PREVIEW = 120
 _DEFAULT_INLINE_SOURCE_LIMIT = 4_096
 _DEFAULT_MAX_ASSET_ITEMS = 100
 _DEFAULT_MAX_ASSET_BYTES = 64 * 1024
+_MAX_INTERACTIVE_ELEMENTS = 2_000
 
 
 @dataclass(slots=True, frozen=True)
@@ -115,7 +117,20 @@ def extract_structure(
         else BeautifulSoup(html_or_soup, "lxml")
     )
 
-    root, node_count, truncated = _walk(soup, limits=limits)
+    # Single-pass pre-count of IDs and tag names avoids O(N^2) select queries per node
+    id_counts: dict[str, int] = {}
+    tag_counts: dict[str, int] = {}
+    for el in soup.find_all(True):
+        tag_counts[el.name] = tag_counts.get(el.name, 0) + 1
+        ident = el.get("id")
+        if ident and isinstance(ident, str):
+            id_counts[ident] = id_counts.get(ident, 0) + 1
+    positions: dict[int, dict[int, int]] = {}
+    root, node_count, truncated = _walk(
+        soup, limits=limits, id_counts=id_counts, tag_counts=tag_counts, positions=positions
+    )
+    interactive, interactive_truncated = _collect_interactive(soup, id_counts, positions)
+    truncated = truncated or interactive_truncated
 
     budget = _AssetBudget(limits.max_asset_items, limits.max_asset_bytes)
     stylesheets, inline_styles = _collect_styles(soup, base_url, limits=limits, budget=budget)
@@ -134,6 +149,7 @@ def extract_structure(
         truncated=truncated,
         node_count=node_count,
         max_depth=limits.max_depth,
+        interactive=interactive,
     )
 
 
@@ -155,11 +171,14 @@ INTERACTIVE_ROLES = frozenset(
 )
 
 
-def build_js_interactive_tagger(
-    max_depth: int = DEFAULT_STRUCTURE_MAX_DEPTH,
-    max_nodes: int = DEFAULT_STRUCTURE_MAX_NODES,
-) -> str:
-    """Compile the in-page JS interactive tagger from Python's canonical spec."""
+def build_js_interactive_tagger() -> str:
+    """Compile the in-page script that numbers every interactive element of the main document.
+
+    Each element gets ``data-pf-action-id`` (document order), ``data-pf-name`` and an identity
+    code in ``data-pf-code``. The code comes from what the element is, not where it is, so it
+    survives insertions above it. Elements that look the same also hash the text around them, and
+    those that still cannot be told apart their position and count, which makes every code unique.
+    """
     tags_literal = json.dumps(sorted(INTERACTIVE_TAGS))
     roles_literal = json.dumps(sorted(INTERACTIVE_ROLES))
     return f"""() => {{
@@ -183,31 +202,137 @@ def build_js_interactive_tagger(
         if (ti !== null && !isNaN(parseInt(ti, 10)) && parseInt(ti, 10) >= 0) return true;
         return false;
     }};
-    let count = 0;
-    let nodeCount = 0;
-    const maxDepth = {max_depth};
-    const maxNodes = {max_nodes};
-
-    function walk(node, depth) {{
-        if (!node || node.nodeType !== 1) return;
-        nodeCount++;
-        if (isInteractive(node)) {{
-            count++;
-            node.setAttribute('data-pf-action-id', String(count));
+    const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    const nameOf = (el) => {{
+        const tag = el.tagName.toLowerCase();
+        let name = el.getAttribute('aria-label');
+        if (!clean(name)) {{
+            name = (el.getAttribute('aria-labelledby') || '').split(/\\s+/)
+                .map((id) => (id && document.getElementById(id)?.textContent) || '').join(' ');
         }}
-        if (depth + 1 < maxDepth && nodeCount < maxNodes) {{
-            for (let child = node.firstElementChild; child; child = child.nextElementSibling) {{
-                walk(child, depth + 1);
-                if (nodeCount >= maxNodes) break;
+        if (!clean(name) && el.labels && el.labels.length) name = el.labels[0].textContent;
+        if (!clean(name)) {{
+            if (tag === 'input') {{
+                const t = (el.getAttribute('type') || '').toLowerCase();
+                if (['button', 'submit', 'reset', 'image'].includes(t)) {{
+                    name = el.getAttribute('value') || el.getAttribute('alt');
+                }}
+            }} else if (tag !== 'select' && tag !== 'textarea' && !el.isContentEditable) {{
+                name = el.textContent;
             }}
         }}
+        if (!clean(name)) {{
+            name = el.getAttribute('placeholder') || el.getAttribute('title')
+                || el.querySelector('img[alt]')?.getAttribute('alt') || el.getAttribute('name');
+        }}
+        return clean(name).slice(0, 100);
+    }};
+    const texts = new Map();
+    const textOf = (el) => {{
+        if (!texts.has(el)) {{
+            const text = clean(el.textContent);
+            texts.set(el, {{ length: text.length, start: text.slice(0, 200) }});
+        }}
+        return texts.get(el);
+    }};
+    const rowTextOf = (el) => {{
+        const row = el.closest('li, tr, article, [role="row"], [role="listitem"]');
+        return row ? textOf(row).start : '';
+    }};
+    // Of the nearest ancestor that says more than the element itself, such as a product card.
+    const nearbyTextOf = (el) => {{
+        let around = el.parentElement;
+        while (around && textOf(around).length <= textOf(el).length) around = around.parentElement;
+        return around ? textOf(around).start : '';
+    }};
+    const hash = (s) => {{
+        let a = 0xdeadbeef, b = 0x41c6ce57;
+        for (let i = 0; i < s.length; i++) {{
+            const c = s.charCodeAt(i);
+            a = Math.imul(a ^ c, 2654435761);
+            b = Math.imul(b ^ c, 1597334677);
+        }}
+        a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+        return (a >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+    }};
+
+    for (const el of document.querySelectorAll('[data-pf-action-id], [data-pf-code]')) {{
+        for (const attr of ['data-pf-action-id', 'data-pf-code', 'data-pf-name']) el.removeAttribute(attr);
     }}
-    const root = document.documentElement || document.body;
-    if (root) {{
-        walk(root, 0);
+    const elements = Array.from(document.querySelectorAll('*')).filter(isInteractive);
+    const names = elements.map(nameOf);
+    const keys = elements.map((el, i) => [
+        el.tagName.toLowerCase(), el.getAttribute('role'), el.getAttribute('type'),
+        el.getAttribute('name'), names[i], el.getAttribute('href'), rowTextOf(el),
+    ].join('\\u0001'));
+    const codes = keys.map(hash);
+    for (let round = 0; round < 5; round++) {{
+        const groups = new Map();
+        codes.forEach((code, i) => {{
+            if (!groups.has(code)) groups.set(code, []);
+            groups.get(code).push(i);
+        }});
+        let duplicates = false;
+        for (const group of groups.values()) {{
+            if (group.length < 2) continue;
+            duplicates = true;
+            group.forEach((i, position) => {{
+                keys[i] += round === 0
+                    ? `\\u0001${{nearbyTextOf(elements[i])}}`
+                    : `|${{position + 1}}/${{group.length}}`;
+                codes[i] = hash(keys[i]);
+            }});
+        }}
+        if (!duplicates) break;
     }}
-    return count;
+    elements.forEach((el, i) => {{
+        el.setAttribute('data-pf-action-id', String(i + 1));
+        el.setAttribute('data-pf-code', codes[i]);
+        el.setAttribute('data-pf-name', names[i]);
+    }});
+    return elements.length;
 }}"""
+
+
+# Attributes the page scripts add for this module and the cleaner; never part of the returned HTML.
+INTERNAL_PAGE_ATTRS: frozenset[str] = frozenset(
+    {"data-pf-action-id", "data-pf-code", "data-pf-name", "data-pf-hidden"}
+)
+
+
+def _collect_interactive(
+    soup: BeautifulSoup,
+    id_counts: dict[str, int],
+    positions: dict[int, dict[int, int]],
+) -> tuple[list[InteractiveElement], bool]:
+    """Flat list of the elements the page script numbered, independent of the tree limits."""
+    elements: list[InteractiveElement] = []
+    seen: set[str] = set()
+    for tag in soup.find_all(attrs={"data-pf-code": True}):
+        code = str(tag["data-pf-code"])
+        if code in seen:
+            continue
+        if len(elements) >= _MAX_INTERACTIVE_ELEMENTS:
+            return elements, True
+        seen.add(code)
+        ident = str(tag.get("id") or "")
+        if ident and id_counts.get(ident) == 1:
+            selector = f"#{_css_escape(ident)}"
+        else:
+            chain = [tag, *(parent for parent in tag.parents if parent.parent is not None)]
+            selector = " > ".join(
+                _path_segment(node, _filtered_attrs(node), id_counts, positions) for node in reversed(chain)
+            )
+        elements.append(
+            InteractiveElement(
+                ref=f"{tag['data-pf-action-id']}-{code}",
+                tag=tag.name,
+                role=str(tag.get("role") or ""),
+                name=str(tag.get("data-pf-name") or ""),
+                selector=selector,
+            )
+        )
+    return elements, False
 
 
 def _is_interactive(tag: Tag) -> bool:
@@ -245,33 +370,23 @@ def _walk(
     soup: BeautifulSoup,
     *,
     limits: StructureLimits,
-    depth: int = 0,
-    counters: list[int] | None = None,
-    action_counters: list[int] | None = None,
+    id_counts: dict[str, int],
+    tag_counts: dict[str, int],
+    positions: dict[int, dict[int, int]],
 ) -> tuple[StructureNode | None, int, bool]:
     """Build the bounded DOM tree starting at the document root."""
-    counters = counters if counters is not None else [0]
-    action_counters = action_counters if action_counters is not None else [0]
+    counters = [0]
     root_tag = _first_element(soup)
     if root_tag is None:
         return None, 0, False
-    # Single-pass pre-count of IDs and tag names avoids O(N^2) select queries per node
-    id_counts: dict[str, int] = {}
-    tag_counts: dict[str, int] = {}
-    for el in soup.find_all(True):
-        if isinstance(el, Tag):
-            tag_counts[el.name] = tag_counts.get(el.name, 0) + 1
-            ident = el.get("id")
-            if ident and isinstance(ident, str):
-                id_counts[ident] = id_counts.get(ident, 0) + 1
     node, truncated = _describe(
         root_tag,
-        depth=depth,
+        depth=0,
         counters=counters,
-        action_counters=action_counters,
         limits=limits,
         id_counts=id_counts,
         tag_counts=tag_counts,
+        positions=positions,
     )
     return node, counters[0], truncated
 
@@ -296,11 +411,11 @@ def _describe(
     *,
     depth: int,
     counters: list[int],
-    action_counters: list[int],
     limits: StructureLimits,
+    id_counts: dict[str, int],
+    tag_counts: dict[str, int],
+    positions: dict[int, dict[int, int]],
     parent_path: str = "",
-    id_counts: dict[str, int] | None = None,
-    tag_counts: dict[str, int] | None = None,
 ) -> tuple[StructureNode, bool]:
     """Recursively describe *tag* within the configured depth/node budget."""
     counters[0] += 1
@@ -308,20 +423,18 @@ def _describe(
     text = _short_text(tag, limits.text_preview)
     attrs = _filtered_attrs(tag)
     selector = _build_selector(tag, attrs)
-    segment = _path_segment(tag, attrs)
+    segment = _path_segment(tag, attrs, id_counts, positions)
     path = f"{parent_path} > {segment}" if parent_path else segment
 
-    is_interactive = _is_interactive(tag)
-    action_id: int | None = None
-    if is_interactive:
-        action_counters[0] += 1
-        action_id = action_counters[0]
+    code = tag.get("data-pf-code")
+    is_interactive = code is not None or _is_interactive(tag)
+    action_id = int(str(tag["data-pf-action-id"])) if code is not None else None
 
     # Derive unique_selector in O(1) using precomputed single-pass counts.
     ident = attrs.get("id")
-    if ident and id_counts and id_counts.get(ident, 0) == 1:
+    if ident and id_counts.get(ident, 0) == 1:
         unique_selector = f"#{_css_escape(ident)}"
-    elif tag_counts and tag_counts.get(tag.name, 0) == 1:
+    elif tag_counts.get(tag.name, 0) == 1:
         unique_selector = tag.name
     else:
         unique_selector = path
@@ -336,11 +449,11 @@ def _describe(
                 child,
                 depth=depth + 1,
                 counters=counters,
-                action_counters=action_counters,
                 limits=limits,
-                parent_path=path,
                 id_counts=id_counts,
                 tag_counts=tag_counts,
+                positions=positions,
+                parent_path=path,
             )
             children.append(child_node)
             if child_truncated:
@@ -358,6 +471,7 @@ def _describe(
         unique_selector=unique_selector,
         interactive=is_interactive,
         action_id=action_id,
+        action_ref=f"{action_id}-{code}" if action_id is not None else None,
     )
     if depth + 1 >= limits.max_depth and has_element_children:
         truncated = True
@@ -399,7 +513,7 @@ def _filtered_attrs(tag: Tag) -> dict[str, str]:
     """Return a JSON-safe attribute map, dropping event handlers and inline styles."""
     attrs: dict[str, str] = {}
     for key, value in tag.attrs.items():
-        if key.startswith("on") or key in _ATTR_BLACKLIST:
+        if key.startswith("on") or key in _ATTR_BLACKLIST or key in INTERNAL_PAGE_ATTRS:
             continue
         attrs[str(key)] = _stringify(value)
     return attrs
@@ -423,10 +537,15 @@ def _build_selector(tag: Tag, attrs: dict[str, str]) -> str:
     return "".join(parts)
 
 
-def _path_segment(tag: Tag, attrs: dict[str, str]) -> str:
+def _path_segment(
+    tag: Tag,
+    attrs: dict[str, str],
+    id_counts: dict[str, int],
+    positions: dict[int, dict[int, int]],
+) -> str:
     """Build a deterministic path segment that identifies *tag* among siblings."""
     ident = attrs.get("id")
-    if ident:
+    if ident and id_counts.get(ident) == 1:
         return f"{tag.name}#{_css_escape(ident)}"
 
     segment = tag.name
@@ -434,12 +553,25 @@ def _path_segment(tag: Tag, attrs: dict[str, str]) -> str:
     if classes:
         segment += "".join(f".{_css_escape(token)}" for token in classes.split() if token)
 
-    siblings = [sibling for sibling in tag.parent.children if isinstance(sibling, Tag)] if tag.parent else []
-    matches = [sibling for sibling in siblings if sibling.name == tag.name]
-    if len(matches) > 1:
-        segment += f":nth-of-type({matches.index(tag) + 1})"
+    parent = tag.parent
+    if parent is None:
+        return segment
+    # Position by identity (``list.index`` compares content, so equal siblings would all be first).
+    # 0 means the tag is the only one of its name; cached per parent to stay linear.
+    known = positions.get(id(parent))
+    if known is None:
+        by_name: dict[str, list[Tag]] = {}
+        for sibling in parent.children:
+            if isinstance(sibling, Tag):
+                by_name.setdefault(sibling.name, []).append(sibling)
+        known = positions[id(parent)] = {
+            id(sibling): index if len(group) > 1 else 0
+            for group in by_name.values()
+            for index, sibling in enumerate(group, 1)
+        }
+    if known[id(tag)]:
+        segment += f":nth-of-type({known[id(tag)]})"
     return segment
-
 
 
 def _css_escape(value: str) -> str:

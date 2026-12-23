@@ -19,6 +19,10 @@ from .virtual_display import XvfbDisplay, XvfbLaunchError, XvfbNotFound
 
 logger = logging.getLogger("pagefetch.fetching.browser")
 
+_BROWSER_START_TIMEOUT = 60.0
+# How long new pages wait for the running ones before an old browser is used once more.
+_RECYCLE_WAIT = 15.0
+
 GEOIP_MISSING_WARNING = (
     "Proxy active but camoufox[geoip] is missing; browser timezone/locale do not match the proxy exit. "
     "Install: pip install 'camoufox[geoip]'"
@@ -100,18 +104,6 @@ _SSRF_PAC_JS = """function FindProxyForURL(url, host) {
 _SSRF_PAC_B64 = base64.b64encode(_SSRF_PAC_JS.encode("ascii")).decode("ascii")
 
 
-def _ssrf_hooks_unpatched() -> bool:
-    """Return True unless test hooks overrode default SSRF/DNS host validation."""
-    from ..utils import urls as urls_mod
-    from . import interception as inter_mod
-
-    return (
-        urls_mod.resolve_host_ips is urls_mod._DEFAULT_RESOLVE_HOOK
-        and inter_mod.async_is_safe_host is urls_mod.async_is_safe_host
-        and not urls_mod.is_safe_host("127.0.0.1", resolve_dns=False)
-    )
-
-
 def _detect_os() -> str | None:
     if sys.platform == "win32":
         return "windows"
@@ -143,6 +135,9 @@ class BrowserRuntime:
         self._start_lock = asyncio.Lock()
         self._active_count = 0
         self._needs_reset = False
+        self._closed = False
+        self._idle = asyncio.Event()
+        self._idle.set()
         self._last_used = time.monotonic()
         self._idle_task: asyncio.Task[None] | None = None
         self._xvfb: XvfbDisplay | None = None
@@ -160,23 +155,37 @@ class BrowserRuntime:
     def mark_needs_reset(self) -> None:
         self._needs_reset = True
 
+    @property
+    def _due_for_recycle(self) -> bool:
+        return self._needs_reset or self._request_count >= self.config.max_requests
+
     def begin_request(self) -> None:
         """Track an active fetch synchronously on the single-threaded event loop."""
         self._cancel_idle_task()
+        self._idle.clear()
         self._active_count += 1
         self._request_count += 1
-        if self.config.max_requests > 0 and self._request_count >= self.config.max_requests:
-            self._needs_reset = True
 
     async def end_request(self) -> None:
         """Release an active fetch and reset or schedule idle reaping when idle."""
         self._active_count = max(0, self._active_count - 1)
         self._last_used = time.monotonic()
         if self._active_count == 0:
-            if self._needs_reset:
+            self._idle.set()
+            if self._due_for_recycle:
                 await self.close_if_unused()
             else:
                 self._schedule_idle_close()
+
+    async def wait_for_recycle(self) -> None:
+        """Before a new page: let the running ones finish when the browser is due for replacement."""
+        deadline = time.monotonic() + _RECYCLE_WAIT
+        while self._due_for_recycle:
+            try:
+                await asyncio.wait_for(self._idle.wait(), timeout=deadline - time.monotonic())
+            except TimeoutError:
+                return
+            await self.close_if_unused()
 
     def _cancel_idle_task(self) -> None:
         task = self._idle_task
@@ -212,13 +221,8 @@ class BrowserRuntime:
         except RuntimeError:
             pass
 
-    def build_camoufox_options(
-        self,
-        host_os: str | None,
-        use_xvfb: bool,
-        proxy: ProxySettings | None = None,
-    ) -> dict[str, Any]:
-        effective_proxy = proxy if proxy is not None else self.proxy
+    def build_camoufox_options(self, host_os: str | None, use_xvfb: bool) -> dict[str, Any]:
+        effective_proxy = self.proxy
         has_proxy = bool(effective_proxy and effective_proxy.url)
         custom_lang = self.config.accept_language != "en-US,en;q=0.5"
         primary_locale = self.config.accept_language.split(",")[0].split(";")[0].strip() or "en-US"
@@ -229,11 +233,15 @@ class BrowserRuntime:
             "network.prefetch-next": False,
             "network.predictor.enabled": False,
             "network.http.speculative-parallel-limit": 0,
+            # The video plugin download at start-up (0.6 MB) would be paid from the proxy quota.
+            "media.gmp-manager.updateEnabled": False,
         }
         options: dict[str, Any] = {
             "headless": not use_xvfb,
             "humanize": self.config.humanize,
             "enable_cache": True,
+            # The engine would report launch and block statistics to api.camoufox.com, outside the proxy.
+            "telemetry": False,
             "block_webrtc": not has_proxy,
             "locale": primary_locale,
         }
@@ -247,7 +255,7 @@ class BrowserRuntime:
                 options["proxy"] = browser_proxy
         else:
             options["geoip"] = False
-            if _ssrf_hooks_unpatched():
+            if not self.config.allow_private_network:
                 firefox_prefs["network.proxy.type"] = 2
                 firefox_prefs["network.proxy.autoconfig_url"] = (
                     f"data:text/javascript;base64,{_SSRF_PAC_B64}"
@@ -277,101 +285,126 @@ class BrowserRuntime:
         options["env"] = browser_env
         return options
 
-    async def start(self, proxy: ProxySettings | None = None) -> None:
+    async def start(self) -> None:
+        """Start the browser if it is not running; installation and launch have separate limits."""
         async with self._start_lock:
+            self._ensure_open()
             if self.is_connected:
                 return
-            if proxy is not None and self.proxy is None:
-                self.proxy = proxy
-            if self._manager is not None:
-                try:
-                    await self._manager.__aexit__(None, None, None)
-                except Exception:
-                    pass
-                self._manager = None
-            self._browser = None
 
             from ..bootstrap import RuntimeBootstrapError, bootstrap_browser
 
+            # An opted-in installation can take minutes and has its own limits.
             try:
                 await bootstrap_browser()
             except RuntimeBootstrapError as exc:
                 raise TransportFailure(
                     FetchErrorInfo("browser_bootstrap_error", str(exc), True, type(exc).__name__)
                 ) from exc
-
             try:
-                from camoufox.async_api import AsyncCamoufox
-
-                host_os = _detect_os()
-                use_xvfb = host_os == "linux"
-                if use_xvfb and (self._xvfb is None or not self._xvfb.is_running):
-                    xvfb = XvfbDisplay()
-                    start_task = asyncio.create_task(asyncio.to_thread(xvfb.start))
-                    try:
-                        await asyncio.shield(start_task)
-                    except asyncio.CancelledError:
-                        try:
-                            await asyncio.shield(start_task)
-                        except Exception:  # noqa: BLE001 — teardown supersedes
-                            pass
-                        finally:
-                            await asyncio.shield(asyncio.to_thread(xvfb.stop))
-                        raise
-                    except XvfbNotFound as exc:
-                        raise TransportFailure(
-                            FetchErrorInfo("xvfb_missing", str(exc), False, "XvfbNotFound")
-                        ) from exc
-                    except XvfbLaunchError as exc:
-                        raise TransportFailure(
-                            FetchErrorInfo("xvfb_launch_error", str(exc), True, "XvfbLaunchError")
-                        ) from exc
-                    self._xvfb = xvfb
-
-                options = self.build_camoufox_options(host_os, use_xvfb, proxy=proxy)
-                self._manager = AsyncCamoufox(**options)
-                self._browser = await self._manager.__aenter__()
-            except TransportFailure:
-                raise
-            except BaseException as exc:
-                if self._manager is not None:
-                    manager = self._manager
-                    self._manager = None
-                    try:
-                        await asyncio.shield(manager.__aexit__(None, None, None))
-                    except BaseException:
-                        pass
-                self._browser = None
-                if self._xvfb is not None:
-                    xvfb = self._xvfb
-                    self._xvfb = None
-                    try:
-                        await asyncio.shield(asyncio.to_thread(xvfb.stop))
-                    except BaseException:
-                        pass
-                if not isinstance(exc, Exception):
-                    raise
-                if type(exc).__name__ == "InvalidIP":
-                    # Camoufox's geoip lookup of the exit IP runs through the proxy: a 407 or a dead
-                    # proxy fails here, so report a non-retryable proxy error instead of a launch error.
-                    raise TransportFailure(
-                        FetchErrorInfo(
-                            "proxy_error",
-                            "browser proxy did not return an exit IP (check proxy credentials and reachability)",
-                            False,
-                            type(exc).__name__,
-                        )
-                    ) from exc
+                await asyncio.wait_for(self._launch(), timeout=_BROWSER_START_TIMEOUT)
+            except TimeoutError as exc:
                 raise TransportFailure(
                     FetchErrorInfo(
                         "browser_launch_error",
-                        "Camoufox could not be launched; ensure 'camoufox[geoip]' is installed "
-                        "and run 'python -m camoufox fetch'",
+                        f"the browser did not start within {_BROWSER_START_TIMEOUT:g} seconds",
                         True,
                         type(exc).__name__,
                     )
                 ) from exc
-            self._needs_reset = False
+            # close() may have given up waiting during the launch: nobody else would stop it.
+            if self._closed:
+                await self._teardown_locked()
+                self._ensure_open()
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise TransportFailure(
+                FetchErrorInfo("client_closed", "PageFetch client has been closed", False)
+            )
+
+    async def _launch(self) -> None:
+        if self._manager is not None:
+            try:
+                await self._manager.__aexit__(None, None, None)
+            except Exception:
+                pass
+            self._manager = None
+        self._browser = None
+
+        try:
+            from camoufox.async_api import AsyncCamoufox
+
+            host_os = _detect_os()
+            use_xvfb = host_os == "linux"
+            if use_xvfb and (self._xvfb is None or not self._xvfb.is_running):
+                xvfb = XvfbDisplay()
+                start_task = asyncio.create_task(asyncio.to_thread(xvfb.start))
+                try:
+                    await asyncio.shield(start_task)
+                except asyncio.CancelledError:
+                    try:
+                        await asyncio.shield(start_task)
+                    except Exception:  # noqa: BLE001 — teardown supersedes
+                        pass
+                    finally:
+                        await asyncio.shield(asyncio.to_thread(xvfb.stop))
+                    raise
+                except XvfbNotFound as exc:
+                    raise TransportFailure(
+                        FetchErrorInfo("xvfb_missing", str(exc), False, "XvfbNotFound")
+                    ) from exc
+                except XvfbLaunchError as exc:
+                    raise TransportFailure(
+                        FetchErrorInfo("xvfb_launch_error", str(exc), True, "XvfbLaunchError")
+                    ) from exc
+                self._xvfb = xvfb
+
+            options = self.build_camoufox_options(host_os, use_xvfb)
+            self._manager = AsyncCamoufox(**options)
+            self._browser = await self._manager.__aenter__()
+        except TransportFailure:
+            raise
+        except BaseException as exc:
+            if self._manager is not None:
+                manager = self._manager
+                self._manager = None
+                try:
+                    await asyncio.shield(manager.__aexit__(None, None, None))
+                except BaseException:
+                    pass
+            self._browser = None
+            if self._xvfb is not None:
+                xvfb = self._xvfb
+                self._xvfb = None
+                try:
+                    await asyncio.shield(asyncio.to_thread(xvfb.stop))
+                except BaseException:
+                    pass
+            if not isinstance(exc, Exception):
+                raise
+            if type(exc).__name__ == "InvalidIP":
+                # Camoufox's geoip lookup of the exit IP runs through the proxy: a 407 or a dead
+                # proxy fails here, so report a non-retryable proxy error instead of a launch error.
+                raise TransportFailure(
+                    FetchErrorInfo(
+                        "proxy_error",
+                        "browser proxy did not return an exit IP (check proxy credentials and reachability)",
+                        False,
+                        type(exc).__name__,
+                    )
+                ) from exc
+            raise TransportFailure(
+                FetchErrorInfo(
+                    "browser_launch_error",
+                    "Camoufox could not be launched; ensure 'camoufox[geoip]' is installed "
+                    "and run 'python -m camoufox fetch'",
+                    True,
+                    type(exc).__name__,
+                )
+            ) from exc
+        self._needs_reset = False
+        self._request_count = self._active_count
 
     async def _teardown_locked(self) -> None:
         """Shut down Camoufox and Xvfb while already holding ``_start_lock``."""
@@ -402,17 +435,18 @@ class BrowserRuntime:
                 except BaseException:
                     pass
 
-    async def close_if_unused(self, *, max_active: int = 0) -> bool:
-        """Close the browser only if active operations do not exceed *max_active*."""
+    async def close_if_unused(self) -> bool:
+        """Close the browser unless a page is using it."""
         async with self._start_lock:
-            if self._active_count > max_active:
+            if self._active_count > 0:
                 return False
             self._cancel_idle_task()
             await self._teardown_locked()
             return True
 
     async def close(self) -> None:
-        """Unconditionally stop the browser process and its Xvfb display."""
+        """Unconditionally stop the browser process and its Xvfb display; no later start."""
+        self._closed = True
         async with self._start_lock:
             self._cancel_idle_task()
             await self._teardown_locked()

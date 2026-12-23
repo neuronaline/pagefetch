@@ -142,7 +142,7 @@ def _render_structure(result: FetchResult) -> str:
 def _render_node(node, indent: int = 0) -> list[str]:
     """Render a DOM node tree with copyable, unique CSS selectors."""
     selector = node.unique_selector or node.path or node.selector
-    badge = f"[#{node.action_id}] " if getattr(node, "interactive", False) and getattr(node, "action_id", None) is not None else ""
+    badge = f"[@{node.action_ref}] " if node.interactive and node.action_ref else ""
     bullet = "  " * indent + f"- {badge}`{selector}`"
     if node.text:
         bullet += f": {node.text}"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 from collections.abc import Sequence
@@ -23,7 +24,7 @@ from .config import (
     PageFetchConfig,
     _normalize_headers_input,
 )
-from .models import PageAction
+from .models import FetchResult, PageAction
 from .utils.headers import merge_headers
 from .utils.rendering import render_results
 from .utils.urls import read_urls_from_file
@@ -204,8 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SPEC",
         default=argparse.SUPPRESS,
         help=(
-            "Challenge solver: auto | none | capsolver | 2captcha | comma-separated "
-            "fallback order (default: auto)"
+            "Paid challenge solver: auto | none | capsolver | 2captcha | comma-separated "
+            "fallback order (default: no paid solver)"
         ),
     )
     parser.add_argument(
@@ -283,6 +284,16 @@ def _build_config(args: argparse.Namespace) -> PageFetchConfig:
     return PageFetchConfig(**flat)
 
 
+def _unused_partial_path(output: Path) -> Path:
+    """Name a partial-results file that keeps the one an earlier interrupted run left behind."""
+    path = output.with_name(f"{output.name}.partial.jsonl")
+    number = 1
+    while path.exists():
+        number += 1
+        path = output.with_name(f"{output.name}.partial{number}.jsonl")
+    return path
+
+
 async def run_batch(
     config: PageFetchConfig,
     urls: list[str],
@@ -306,31 +317,50 @@ async def run_batch(
         raise ValueError("the input file does not contain any URLs")
     extract_structure = output_format in {"structure", "raw"}
     include_screenshot = screenshot != "none" and output_format in {"raw", "json"}
-    async with PageFetch(config=config) as client:
-        results = await client.fetch_many(
-            urls,
-            structure=extract_structure,
-            screenshot=screenshot,
-            screenshot_format=screenshot_format,
-            headers=headers,
-            cookies=cookies,
-            actions=actions,
-            capture_xhr=capture_xhr,
+    # Finished results are kept on disk as they arrive, so an interrupted batch keeps them.
+    partial = _unused_partial_path(output) if output else None
+
+    def _keep(result: FetchResult) -> None:
+        line = result.to_dict(
+            include_html=include_html,
+            include_structure=extract_structure,
+            include_screenshot=include_screenshot,
         )
-    rendered = render_results(
-        results,
-        output_format,
-        include_html=include_html,
-        include_structure=extract_structure,
-        include_screenshot=include_screenshot,
-    )
-    if output:
-        output.write_text(rendered, encoding="utf-8")
-    else:
+        with partial.open("a", encoding="utf-8", errors="replace") as handle:
+            handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+    try:
+        async with PageFetch(config=config) as client:
+            client._on_result = _keep if partial else None
+            results = await client.fetch_many(
+                urls,
+                structure=extract_structure,
+                screenshot=screenshot,
+                screenshot_format=screenshot_format,
+                headers=headers,
+                cookies=cookies,
+                actions=actions,
+                capture_xhr=capture_xhr,
+            )
+        rendered = render_results(
+            results,
+            output_format,
+            include_html=include_html,
+            include_structure=extract_structure,
+            include_screenshot=include_screenshot,
+        )
+        if output:
+            output.write_text(rendered, encoding="utf-8", errors="replace")
+            partial.unlink(missing_ok=True)
+    except BaseException:
+        if partial and partial.exists():
+            print(f"pagefetch: finished results are in {partial}", file=sys.stderr)
+        raise
+    if not output:
         try:
             print(rendered)
         except UnicodeEncodeError:
-            sys.stdout.buffer.write((rendered + "\n").encode("utf-8"))
+            sys.stdout.buffer.write((rendered + "\n").encode("utf-8", "replace"))
     total = len(results)
     if total == 0:
         return 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -17,11 +18,12 @@ from bs4 import BeautifulSoup
 from ..config import PageFetchConfig
 from ..cookies import CookieProfile
 from ..exceptions import TransportFailure
-from ..models import ActionResult, FetchErrorInfo, PageAction, SolverAttemptInfo
+from ..models import ActionResult, FetchErrorInfo, SolverAttemptInfo
 from ..processing.challenges import WAF_CHALLENGE_HEADERS
 from ..processing.detector import ConfidenceReport, analyze_html, apply_waf_header_downgrade
 from ..processing.pipeline import is_explicit_non_html_mime
 from ..processing.sections import prepare_expanded_dom
+from ..processing.structure import build_js_interactive_tagger
 from ..proxy.providers import ProxySettings
 from ..solver.models import SolverError
 from ..solver.page_bridge import (
@@ -30,7 +32,8 @@ from ..solver.page_bridge import (
     inject_solution_and_verify,
 )
 from ..solver.providers import SolverChain
-from ..utils.headers import CREDENTIAL_HEADERS, header_value, merge_headers
+from ..utils.headers import header_value, merge_headers
+from ..utils.offload import run_parsing
 from .capture import (
     BrowserFetchOptions,
     BrowserResponse,
@@ -47,6 +50,7 @@ from .expander import (
     ExpansionNavigatedAway,
     expand_disclosures_only,
     iterate_dynamic_tabs,
+    mark_hidden_text,
     neutralize_overlays_and_unlock_scroll,
 )
 from .interception import PageNetworkTracker
@@ -68,6 +72,29 @@ _MIN_RETRY_BUDGET = 10.0
 
 logger = logging.getLogger("pagefetch.fetching.browser")
 
+_JS_TAG_INTERACTIVE_ELEMENTS = build_js_interactive_tagger()
+# Broad on purpose: the engine names a self-signed certificate ``SSL_ERROR_UNKNOWN``. A handshake
+# that fails for another reason fails again on the second opening.
+_CERTIFICATE_ERROR_RE = re.compile(r"\b(?:SEC|SSL|MOZILLA_PKIX)_ERROR_[A-Z0-9_]+")
+_ENGINE_ERROR_RE = re.compile(r"\b(?:NS|SEC|SSL|MOZILLA_PKIX)_ERROR_[A-Z0-9_]+")
+# A second look is enough for these: they rarely change within seconds.
+_SINGLE_RETRY_ERRORS = frozenset({"NS_ERROR_UNKNOWN_HOST", "NS_ERROR_CONNECTION_REFUSED"})
+# Little text on these is the page itself, not a failed load.
+_GONE_STATUS_CODES = frozenset({404, 410})
+
+
+def _engine_message(exc: BaseException) -> str:
+    """The error without Playwright's call log, which repeats the address: that may hold any word or a token."""
+    return str(exc).partition("\nCall log")[0]
+
+
+class _InvalidCertificate(Exception):
+    """The first navigation failed on the server certificate."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
 
 @dataclass(slots=True)
 class _InteractionOutcome:
@@ -80,6 +107,19 @@ class _InteractionOutcome:
     snapshot_url: str | None = None
     snapshot_status: int | None = None
     snapshot_headers: dict[str, str] | None = None
+
+
+@dataclass(slots=True)
+class _LoadedPage:
+    """A page that was navigated to and is ready for interactions."""
+
+    response: Any
+    unresolved_challenge: bool
+    weak_main: bool
+    page_deadline: float
+    solver_info: SolverAttemptInfo | None
+    # Identity of the document headers seen before solving, to tell whether the page reloaded.
+    pre_solve_headers: dict[str, str] | None
 
 
 class BrowserFetcher:
@@ -106,20 +146,17 @@ class BrowserFetcher:
     def proxy(self) -> ProxySettings | None:
         return self._runtime.proxy
 
-    @proxy.setter
-    def proxy(self, value: ProxySettings | None) -> None:
-        self._runtime.proxy = value
-
-    async def start(self, proxy: ProxySettings | None = None) -> None:
-        await self._runtime.start(proxy=proxy)
+    async def start(self) -> None:
+        await self._runtime.start()
 
     async def close(self) -> None:
         await self._runtime.close()
 
     @staticmethod
-    def _timeout_failure() -> TransportFailure:
+    def _timeout_failure(exception_type: str | None = None) -> TransportFailure:
+        # A timeout is always worth retrying; the loop stops when its time is used up.
         return TransportFailure(
-            FetchErrorInfo("browser_timeout", "browser navigation timed out", False)
+            FetchErrorInfo("browser_timeout", "browser navigation timed out", True, exception_type)
         )
 
     @staticmethod
@@ -132,9 +169,12 @@ class BrowserFetcher:
             )
         )
 
-    @staticmethod
-    def _classify_browser_error(exc: Exception) -> TransportFailure:
-        message = str(exc).lower()
+    @classmethod
+    def _classify_browser_error(cls, exc: Exception) -> TransportFailure:
+        message = _engine_message(exc)
+        engine_code = _ENGINE_ERROR_RE.search(message)
+        reason = f": {engine_code[0]}" if engine_code else ""
+        message = message.lower()
         proxy_tokens = (
             "err_tunnel_connection_failed",
             "ns_error_proxy_forbidden",
@@ -145,13 +185,20 @@ class BrowserFetcher:
             "proxy 403",
         )
         if "timeout" in message:
-            code, public_message, retryable = "browser_timeout", "browser navigation timed out", True
-        elif any(token in message for token in proxy_tokens):
+            return cls._timeout_failure(type(exc).__name__)
+        if any(token in message for token in proxy_tokens):
             code = "proxy_forbidden" if ("forbidden" in message or "403" in message) else "proxy_error"
-            public_message, retryable = f"browser proxy connection failed: {exc}", False
-        else:
-            code, public_message, retryable = "browser_navigation_error", "browser navigation failed", True
-        return TransportFailure(FetchErrorInfo(code, public_message, retryable, type(exc).__name__))
+            return TransportFailure(
+                FetchErrorInfo(code, f"browser proxy connection failed{reason}", False, type(exc).__name__)
+            )
+        failure = TransportFailure(
+            FetchErrorInfo(
+                "browser_navigation_error", f"browser navigation failed{reason}", True, type(exc).__name__
+            )
+        )
+        if engine_code and engine_code[0] in _SINGLE_RETRY_ERRORS:
+            failure.max_retries = 1
+        return failure
 
     async def _backoff_before_deadline(self, attempt: int, deadline: float) -> bool:
         remaining = deadline - time.monotonic()
@@ -174,7 +221,9 @@ class BrowserFetcher:
         """Fetch a URL through the browser with adaptive retries and clean per-attempt contexts."""
         opts = options or BrowserFetchOptions()
         cfg = self.config
-        total_deadline = time.monotonic() + cfg.timeout
+        # The clock starts once a browser slot is free and the browser runs.
+        total_deadline: float | None = None
+        short_page_retried = False
         active_cookie_profile = cookie_profile
 
         def _cookies_exhausted(profile: CookieProfile | None) -> bool:
@@ -192,160 +241,185 @@ class BrowserFetcher:
             nonlocal solver_attempted
             solver_attempted = True
 
-        self._runtime.begin_request()
-        try:
-            last_failure: TransportFailure | None = None
-            for attempt in range(cfg.retries + 1):
-                try:
+        # Once an action ran, a new attempt would send it again: no retry from then on.
+        actions_started = False
+
+        def _mark_actions_started() -> None:
+            nonlocal actions_started
+            actions_started = True
+
+        last_failure: TransportFailure | None = None
+        for attempt in range(cfg.retries + 1):
+            # Set while the page waits for a slot with a running browser.
+            waiting_since: float | None = None
+            try:
+                if total_deadline is not None and total_deadline - time.monotonic() <= 0:
+                    raise self._timeout_failure()
+                attempt_proxy = proxy
+                waiting_since = time.monotonic()
+                async with self._page_slot():
+                    if total_deadline is None:
+                        total_deadline = time.monotonic() + cfg.timeout
+                    else:
+                        # Time spent waiting for a slot or a browser start is not the page's.
+                        total_deadline += time.monotonic() - waiting_since
+                    waiting_since = None
                     remaining = total_deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise self._timeout_failure()
-                    attempt_proxy = proxy
-                    async with self.semaphore:
-                        if attempt_proxy is not None and self.proxy is None:
-                            self.proxy = attempt_proxy
-                        await asyncio.wait_for(self.start(proxy=attempt_proxy), timeout=remaining)
-                        remaining = total_deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise self._timeout_failure()
-                        if attempt < cfg.retries:
-                            attempt_timeout = min(
-                                remaining,
-                                max(
-                                    15.0,
-                                    (cfg.timeout / (cfg.retries + 1)) * 1.6,
-                                    _PASSIVE_CHALLENGE_CAP + _ATTEMPT_OVERHEAD,
-                                ),
-                            )
-                        else:
-                            attempt_timeout = remaining
-                        can_rotate_proxy = bool(
-                            callable(proxy_resolver)
-                            and attempt_proxy
-                            and attempt_proxy.provider in {"decodo", "byteful"}
-                            and attempt_proxy.url
+                    if attempt < cfg.retries:
+                        attempt_timeout = min(
+                            remaining,
+                            max(
+                                15.0,
+                                (cfg.timeout / (cfg.retries + 1)) * 1.6,
+                                _PASSIVE_CHALLENGE_CAP + _ATTEMPT_OVERHEAD,
+                            ),
                         )
-                        allow_solver = bool(
-                            self.solver_chain is not None
-                            and self.solver_chain.is_active
-                            and not solver_attempted
-                            and (
-                                attempt == cfg.retries
-                                or (not can_rotate_proxy and cookie_exhausted)
-                            )
+                    else:
+                        attempt_timeout = remaining
+                    can_rotate_proxy = bool(
+                        callable(proxy_resolver)
+                        and attempt_proxy
+                        and attempt_proxy.provider in {"decodo", "byteful"}
+                        and attempt_proxy.url
+                    )
+                    allow_solver = bool(
+                        self.solver_chain is not None
+                        and self.solver_chain.is_active
+                        and not solver_attempted
+                        and (
+                            attempt == cfg.retries
+                            or (not can_rotate_proxy and cookie_exhausted)
+                            # No further attempt fits, so this is the solver's only chance.
+                            or remaining - attempt_timeout < _MIN_RETRY_BUDGET
                         )
-                        result = await self._fetch_page_once(
-                            url,
-                            options=opts,
-                            proxy=attempt_proxy,
-                            cookie_profile=active_cookie_profile,
-                            page_timeout=attempt_timeout,
-                            allow_solver=allow_solver,
-                            on_solver_invoked=_mark_solver_attempted,
-                        )
-                    if result.raw_content is not None:
-                        return result
-                    report = apply_waf_header_downgrade(
-                        analyze_html(result.html, soup=result.soup),
-                        result.headers,
-                        status_code=result.status_code,
-                        threshold=cfg.confidence_threshold,
                     )
-                    result.confidence = report
-
-                    empty = not result.html.strip()
-                    very_low_threshold = min(0.40, cfg.confidence_threshold)
-                    has_substantive_content = (
-                        not report.challenge
-                        and not report.javascript_shell
-                        and "very little visible text" not in report.reasons
+                    result = await self._fetch_page_accepting_certificates(
+                        url,
+                        options=opts,
+                        proxy=attempt_proxy,
+                        cookie_profile=active_cookie_profile,
+                        page_deadline=time.monotonic() + attempt_timeout,
+                        allow_solver=allow_solver,
+                        on_solver_invoked=_mark_solver_attempted,
+                        on_actions_started=_mark_actions_started,
                     )
-                    is_site_block = result.status_code in {403, 429, 503} and not (
-                        has_substantive_content and result.status_code == 503
-                    )
-                    transient_status = (
-                        result.status_code in {407, 502, 504}
-                        and report.score < cfg.confidence_threshold
-                    )
-                    needs_retry = (
-                        empty
-                        or report.challenge
-                        or report.javascript_shell
-                        or is_site_block
-                        or transient_status
-                        or (report.score < very_low_threshold and not has_substantive_content)
-                    )
-                    can_retry_after_solve = not (
-                        result.solver_info is not None
-                        and not result.solver_info.solved
-                        and not can_rotate_proxy
-                    )
-                    if needs_retry and attempt < cfg.retries and can_retry_after_solve:
-                        # A decoupled solver call may legitimately exceed total_deadline;
-                        # never discard a post-solve result by raising browser_timeout.
-                        if solver_attempted and time.monotonic() >= total_deadline:
-                            return result
-                        if total_deadline - time.monotonic() < _MIN_RETRY_BUDGET:
-                            return result
-                        if cookie_rotator is not None and (is_site_block or report.challenge):
-                            prev_id = active_cookie_profile.id if active_cookie_profile is not None else None
-                            rotated = cookie_rotator(attempt + 1)
-                            if rotated is None or rotated.id == prev_id or _cookies_exhausted(rotated):
-                                cookie_exhausted = True
-                            if rotated is not None or (
-                                active_cookie_profile is not None
-                                and active_cookie_profile.ephemeral_clearance
-                            ):
-                                active_cookie_profile = rotated
-                        should_rotate_proxy = (
-                            is_site_block
-                            or report.challenge
-                            or result.status_code in {502, 504}
-                        )
-                        if should_rotate_proxy and callable(proxy_resolver):
-                            new_proxy = proxy_resolver(attempt + 1)
-                            if new_proxy is not None:
-                                proxy = new_proxy
-                        if not await self._backoff_before_deadline(attempt, total_deadline):
-                            if solver_attempted:
-                                return result
-                            raise self._timeout_failure()
-                        continue
-
+                if result.raw_content is not None:
                     return result
-                except TimeoutError as exc:
-                    raise self._timeout_failure() from exc
-                except TransportFailure as exc:
-                    last_failure = exc
-                    if not exc.error.retryable or attempt >= cfg.retries:
-                        raise
-                    if callable(proxy_resolver):
+                report = apply_waf_header_downgrade(
+                    await run_parsing(len(result.html), analyze_html, result.html, soup=result.soup),
+                    result.headers,
+                    status_code=result.status_code,
+                    threshold=cfg.confidence_threshold,
+                )
+                result.confidence = report
+
+                empty = not result.html.strip()
+                very_low_threshold = min(0.40, cfg.confidence_threshold)
+                has_substantive_content = (
+                    not report.challenge
+                    and not report.javascript_shell
+                    and "very little visible text" not in report.reasons
+                )
+                is_site_block = result.status_code in {403, 429, 503} and not (
+                    has_substantive_content and result.status_code == 503
+                )
+                transient_status = (
+                    result.status_code in {407, 502, 504}
+                    and report.score < cfg.confidence_threshold
+                )
+                little_text = (
+                    empty
+                    or report.javascript_shell
+                    or (report.score < very_low_threshold and not has_substantive_content)
+                )
+                if result.status_code in _GONE_STATUS_CODES or (result.status_code == 200 and short_page_retried):
+                    little_text = False
+                needs_retry = little_text or report.challenge or is_site_block or transient_status
+                can_retry_after_solve = not (
+                    result.solver_info is not None
+                    and not result.solver_info.solved
+                    and not can_rotate_proxy
+                )
+                if needs_retry and not actions_started and attempt < cfg.retries and can_retry_after_solve:
+                    if total_deadline - time.monotonic() < _MIN_RETRY_BUDGET:
+                        return result
+                    if cookie_rotator is not None and (is_site_block or report.challenge):
+                        prev_id = active_cookie_profile.id if active_cookie_profile is not None else None
+                        rotated = cookie_rotator(attempt + 1)
+                        if rotated is None or rotated.id == prev_id or _cookies_exhausted(rotated):
+                            cookie_exhausted = True
+                        if rotated is not None or (
+                            active_cookie_profile is not None
+                            and active_cookie_profile.ephemeral_clearance
+                        ):
+                            active_cookie_profile = rotated
+                    should_rotate_proxy = (
+                        is_site_block
+                        or report.challenge
+                        or result.status_code in {502, 504}
+                    )
+                    short_page_retried = short_page_retried or (little_text and result.status_code == 200)
+                    if should_rotate_proxy and callable(proxy_resolver):
                         new_proxy = proxy_resolver(attempt + 1)
                         if new_proxy is not None:
                             proxy = new_proxy
-                    cause_text = str(exc.__cause__ or exc).lower()
-                    browser_dead = (
-                        exc.error.code == "browser_launch_error"
-                        or not self._runtime.is_connected
-                        or any(
-                            tok in cause_text
-                            for tok in (
-                                "browser has been closed",
-                                "target page, context or browser has been closed",
-                                "connection closed",
-                            )
+                    if not await self._backoff_before_deadline(attempt, total_deadline):
+                        return result
+                    continue
+
+                return result
+            except TimeoutError as exc:
+                raise self._timeout_failure() from exc
+            except TransportFailure as exc:
+                last_failure = exc
+                exc.actions_started = actions_started
+                retry_limit = cfg.retries if exc.max_retries is None else min(cfg.retries, exc.max_retries)
+                if actions_started or not exc.error.retryable or attempt >= retry_limit:
+                    raise
+                # A browser that did not start is retried like a failed page, and the time it
+                # took is not the page's either.
+                if total_deadline is None:
+                    total_deadline = time.monotonic() + cfg.timeout
+                elif waiting_since is not None:
+                    total_deadline += time.monotonic() - waiting_since
+                if callable(proxy_resolver):
+                    new_proxy = proxy_resolver(attempt + 1)
+                    if new_proxy is not None:
+                        proxy = new_proxy
+                cause_text = str(exc.__cause__ or exc).lower()
+                browser_dead = (
+                    exc.error.code == "browser_launch_error"
+                    or not self._runtime.is_connected
+                    or any(
+                        tok in cause_text
+                        for tok in (
+                            "browser has been closed",
+                            "target page, context or browser has been closed",
+                            "connection closed",
                         )
                     )
-                    if browser_dead:
-                        if not await self._runtime.close_if_unused(max_active=1):
-                            self._runtime.mark_needs_reset()
-                    if not await self._backoff_before_deadline(attempt, total_deadline):
-                        raise self._timeout_failure() from exc
-            raise AssertionError(
-                f"browser retry loop exited without terminating: last_failure={last_failure!r}"
-            )
-        finally:
-            await self._runtime.end_request()
+                )
+                if browser_dead:
+                    # This page has left its slot; any other one still open keeps the browser.
+                    if not await self._runtime.close_if_unused():
+                        self._runtime.mark_needs_reset()
+                if not await self._backoff_before_deadline(attempt, total_deadline):
+                    raise self._timeout_failure() from exc
+        raise AssertionError(
+            f"browser retry loop exited without terminating: last_failure={last_failure!r}"
+        )
+
+    @asynccontextmanager
+    async def _page_slot(self) -> AsyncIterator[None]:
+        """Hold one browser slot with a running browser; only pages in a slot count as active."""
+        async with self.semaphore:
+            await self._runtime.wait_for_recycle()
+            self._runtime.begin_request()
+            try:
+                await self.start()
+                yield
+            finally:
+                await self._runtime.end_request()
 
     @asynccontextmanager
     async def _open_isolated_page(
@@ -356,6 +430,8 @@ class BrowserFetcher:
         effective_proxy: ProxySettings | None,
         cookie_profile: CookieProfile | None,
         setup_timeout: float | None = None,
+        warnings: list[str] | None = None,
+        ignore_https_errors: bool = False,
     ) -> AsyncIterator[tuple[Any, PageNetworkTracker, list[Any], asyncio.Event, bool]]:
         """Create and deterministically tear down an isolated context + tracked page."""
         cfg = self.config
@@ -367,11 +443,10 @@ class BrowserFetcher:
             else None
         )
         context_headers = merge_headers(base_lang, options.headers)
-        has_credential_headers = any(k.lower() in CREDENTIAL_HEADERS for k in context_headers)
 
         context_kwargs: dict[str, Any] = {
             "bypass_csp": False,
-            "ignore_https_errors": True,
+            "ignore_https_errors": ignore_https_errors,
             "java_script_enabled": True,
             "accept_downloads": True,
         }
@@ -390,8 +465,10 @@ class BrowserFetcher:
             has_proxy=has_proxy,
             capture_xhr=options.capture_xhr,
             screenshot=(options.screenshot != "none"),
-            strip_cross_origin_credentials=has_credential_headers,
+            headers=context_headers,
+            warnings=warnings,
             max_content_size=cfg.max_content_size,
+            allow_private_network=cfg.allow_private_network,
         )
         try:
             async with asyncio.timeout(setup_timeout):
@@ -487,7 +564,8 @@ class BrowserFetcher:
         if probe["text"] >= 600:
             return False
         try:
-            return analyze_html(await page.content()).challenge
+            html = await page.content()
+            return (await run_parsing(len(html), analyze_html, html)).challenge
         except Exception:
             return False
 
@@ -563,18 +641,27 @@ class BrowserFetcher:
         page: Any,
         url: str,
         *,
+        tracker: PageNetworkTracker,
         has_auth_proxy: bool,
         goto_timeout_ms: int,
     ) -> Any:
         # Only the proxy-auth handshake is serialized; the DOM wait runs outside the lock.
         # Both waits share one budget: the DOM wait gets only what commit did not use.
         started = time.monotonic()
-        if has_auth_proxy:
-            async with self._proxy_nav_lock:
-                started = time.monotonic()
-                response = await page.goto(url, wait_until="commit", timeout=goto_timeout_ms)
-        else:
-            response = await page.goto(url, wait_until="commit", timeout=goto_timeout_ms)
+
+        async def _commit(target: str) -> Any:
+            nonlocal started
+            if has_auth_proxy:
+                async with self._proxy_nav_lock:
+                    started = time.monotonic()
+                    return await page.goto(target, wait_until="commit", timeout=goto_timeout_ms)
+            return await page.goto(target, wait_until="commit", timeout=goto_timeout_ms)
+
+        response = await _commit(url)
+        if tracker.headers_lost_on(response):
+            # A redirect within the target dropped the caller's headers: ask for that address directly.
+            await tracker.rearm_headers()
+            response = await _commit(response.url)
         remaining_ms = max(1, int(goto_timeout_ms - (time.monotonic() - started) * 1000))
         await page.wait_for_load_state("domcontentloaded", timeout=remaining_ms)
         return response
@@ -613,23 +700,24 @@ class BrowserFetcher:
             self._run_goto(
                 page,
                 url,
+                tracker=tracker,
                 has_auth_proxy=has_auth_proxy,
                 goto_timeout_ms=goto_timeout_ms,
             )
         )
         abort_task = asyncio.create_task(tracker.abort_event.wait())
         try:
-            done, pending = await asyncio.wait(
-                {goto_task, abort_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for p_task in pending:
-                p_task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                done, _ = await asyncio.wait(
+                    {goto_task, abort_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                # ``asyncio.wait`` leaves both tasks running when the caller is cancelled.
+                for task in (goto_task, abort_task):
+                    task.cancel()
+                await asyncio.gather(goto_task, abort_task, return_exceptions=True)
             if abort_task in done:
-                if goto_task in done and not goto_task.cancelled():
-                    _ = goto_task.exception()
                 self._check_tracker_abort(tracker)
             response = goto_task.result()
         except TransportFailure:
@@ -678,6 +766,7 @@ class BrowserFetcher:
         unresolved_challenge: bool,
         weak_main: bool,
         warnings: list[str],
+        on_actions_started: Callable[[], None] | None = None,
     ) -> _InteractionOutcome:
         """Run actions, scrolling, and expansion, returning captured DOM, media, and fallback metadata."""
         cfg = self.config
@@ -700,22 +789,19 @@ class BrowserFetcher:
 
         await neutralize_overlays_and_unlock_scroll(page)
         if options.actions:
-            from .actions import execute_page_actions, normalize_actions
+            from .actions import execute_page_actions
 
-            normalized = (
-                list(options.actions)
-                if all(isinstance(item, PageAction) for item in options.actions)
-                else normalize_actions(options.actions)
-            )
+            if on_actions_started is not None:
+                on_actions_started()
             actions_executed = await execute_page_actions(
                 page,
-                normalized,
+                options.actions,
                 humanize=bool(cfg.humanize),
                 default_timeout=min(15.0, cfg.timeout),
                 warnings=warnings,
                 network_activity=tracker.activity,
             )
-            await neutralize_overlays_and_unlock_scroll(page)
+            await neutralize_overlays_and_unlock_scroll(page, named_only=True)
 
         scroll_budget_end = page_deadline - (3.5 if options.expand else 1.5)
         limit_reached = await controlled_scroll(
@@ -743,6 +829,7 @@ class BrowserFetcher:
             # Snapshot first: if a click navigates away and cannot be undone, fall back to
             # this pre-expansion document and its HTTP metadata.
             pre_expand_url = page.url or url
+            await self._annotate_dom(page, options)
             pre_expand_html = await page.content()
             pre_expand_status, pre_expand_headers = doc_status_and_headers(tracker, response)
             try:
@@ -750,18 +837,21 @@ class BrowserFetcher:
                     page, deadline=expand_deadline, network_activity=tracker.activity
                 )
                 screenshot_bytes, screenshot_ext = await capture_screenshot(page, options, warnings)
+                await self._annotate_dom(page, options)
                 baseline_html, raw_sections = await iterate_dynamic_tabs(
                     page, deadline=expand_deadline, network_activity=tracker.activity
                 )
-                html, response_soup = prepare_expanded_dom(baseline_html, raw_sections)
+                html, response_soup = await run_parsing(
+                    len(baseline_html), prepare_expanded_dom, baseline_html, raw_sections
+                )
             except ExpansionNavigatedAway as exc:
                 if exc.baseline_html is not None:
                     warnings.append(
                         "Tab expansion navigated away and the page could not be restored; "
                         "returned content captured before navigation."
                     )
-                    html, response_soup = prepare_expanded_dom(
-                        exc.baseline_html, exc.sections or []
+                    html, response_soup = await run_parsing(
+                        len(exc.baseline_html), prepare_expanded_dom, exc.baseline_html, exc.sections or []
                     )
                 else:
                     warnings.append(
@@ -778,15 +868,15 @@ class BrowserFetcher:
                 snapshot_status = pre_expand_status
                 snapshot_headers = pre_expand_headers
         else:
+            await self._annotate_dom(page, options)
             html = await page.content()
             screenshot_bytes, screenshot_ext = await capture_screenshot(page, options, warnings)
 
-        if len(html) > cfg.max_content_size * cfg.pre_check_byte_margin:
-            raise TransportFailure(
-                FetchErrorInfo("content_too_large", "rendered content exceeds maximum size", True)
+        # After a navigation that could not be undone, the page's frames are those of another document.
+        if weak_main and snapshot_url is None:
+            html, response_soup = await include_same_site_frames(
+                page, html, page.url or url, warnings, response_soup
             )
-        if weak_main and not options.expand:
-            html = await include_same_site_frames(page, html, page.url or url, warnings)
 
         return _InteractionOutcome(
             html=html,
@@ -798,6 +888,17 @@ class BrowserFetcher:
             snapshot_status=snapshot_status,
             snapshot_headers=snapshot_headers,
         )
+
+    @staticmethod
+    async def _annotate_dom(page: Any, options: BrowserFetchOptions) -> None:
+        """Record what only the live page knows, right before its HTML is captured."""
+        await mark_hidden_text(page)
+        if not options.tag_refs:
+            return
+        try:
+            await page.evaluate(_JS_TAG_INTERACTIVE_ELEMENTS)
+        except Exception as exc:
+            logger.debug("Failed to number interactive elements: %s", exc)
 
     async def _solve_challenge_in_page(
         self,
@@ -900,6 +1001,217 @@ class BrowserFetcher:
             fallback_from=fallback_from,
         )
 
+    async def _fetch_page_accepting_certificates(self, url: str, **kwargs: Any) -> BrowserResponse:
+        """Open the page; an invalid certificate is accepted on a second opening that adds a warning."""
+        try:
+            return await self._fetch_page_once(url, **kwargs)
+        except _InvalidCertificate as exc:
+            # Not a retry: the same attempt, opened again at once.
+            return await self._fetch_page_once(url, certificate_error=exc.code, **kwargs)
+
+    async def _load_page(
+        self,
+        page: Any,
+        tracker: PageNetworkTracker,
+        downloads: list[Any],
+        download_event: asyncio.Event,
+        url: str,
+        *,
+        options: BrowserFetchOptions,
+        effective_proxy: ProxySettings | None,
+        has_auth_proxy: bool,
+        page_deadline: float,
+        warnings: list[str],
+        allow_solver: bool,
+        on_solver_invoked: Callable[[], None] | None,
+        certificate_error: str | None,
+    ) -> _LoadedPage | BrowserResponse:
+        """Navigate to *url* and wait, solving a challenge if allowed.
+
+        Returns a finished :class:`BrowserResponse` when the address is not an HTML page.
+        """
+        cfg = self.config
+        pre_challenge_html: str | None = None
+        async with asyncio.timeout(max(1.0, page_deadline - time.monotonic())):
+            try:
+                response, unresolved_challenge, weak_main, download_started = (
+                    await self._navigate_and_await_readiness(
+                        page,
+                        tracker,
+                        url,
+                        has_auth_proxy=has_auth_proxy,
+                        page_deadline=page_deadline,
+                    )
+                )
+            except Exception as exc:
+                match = _CERTIFICATE_ERROR_RE.search(_engine_message(exc))
+                if match and certificate_error is None:
+                    raise _InvalidCertificate(match[0]) from exc
+                raise
+            self._check_tracker_abort(tracker)
+            blocked_url = await tracker.check_ssrf(getattr(page, "url", None))
+            if blocked_url:
+                raise self._ssrf_failure(blocked_url)
+            non_html_resp = await build_non_html_response(
+                page,
+                tracker,
+                response,
+                downloads,
+                download_event,
+                url,
+                options=options,
+                max_content_size=cfg.max_content_size,
+                timeout=cfg.timeout,
+                download_started=download_started,
+                page_deadline=page_deadline,
+                warnings=warnings,
+            )
+            if non_html_resp is not None:
+                return non_html_resp
+
+            if not unresolved_challenge and allow_solver:
+                pre_probe = await in_page_metrics(page)
+                if pre_probe["text"] < 600:
+                    pre_challenge_html = await page.content()
+                    pre_status, pre_headers = doc_status_and_headers(tracker, response)
+                    pre_report = apply_waf_header_downgrade(
+                        await run_parsing(len(pre_challenge_html), analyze_html, pre_challenge_html),
+                        pre_headers,
+                        status_code=pre_status,
+                        threshold=cfg.confidence_threshold,
+                    )
+                    if pre_report.challenge:
+                        unresolved_challenge = True
+
+        solver_info: SolverAttemptInfo | None = None
+        pre_solve_headers_ref = tracker.last_document_headers
+        if unresolved_challenge and allow_solver and self.solver_chain is not None:
+            unresolved_challenge, solver_info = await self._solve_challenge_in_page(
+                page,
+                tracker,
+                response,
+                effective_proxy=effective_proxy,
+                warnings=warnings,
+                pre_html=pre_challenge_html,
+                persist_clearance=options.persist_clearance,
+            )
+            if solver_info is not None and on_solver_invoked is not None:
+                on_solver_invoked()
+            post_budget = min(cfg.timeout, 30.0) if not unresolved_challenge else min(cfg.timeout, 15.0)
+            if not unresolved_challenge:
+                weak_main = False
+            page_deadline = time.monotonic() + post_budget
+        return _LoadedPage(
+            response=response,
+            unresolved_challenge=unresolved_challenge,
+            weak_main=weak_main,
+            page_deadline=page_deadline,
+            solver_info=solver_info,
+            pre_solve_headers=pre_solve_headers_ref,
+        )
+
+    async def _capture_result(
+        self,
+        page: Any,
+        tracker: PageNetworkTracker,
+        downloads: list[Any],
+        download_event: asyncio.Event,
+        url: str,
+        *,
+        options: BrowserFetchOptions,
+        loaded: _LoadedPage,
+        outcome: _InteractionOutcome,
+        interaction_start_url: str,
+        warnings: list[str],
+    ) -> BrowserResponse:
+        """Turn what the interactions left behind into the response of this address."""
+        cfg = self.config
+        response, solver_info = loaded.response, loaded.solver_info
+        final_url = outcome.snapshot_url or page.url or url
+        if tracker.prefetch_blocked:
+            logger.debug("Blocked %d prefetch requests", tracker.prefetch_blocked)
+        interaction_navigation = None
+        if urldefrag(final_url)[0] != interaction_start_url:
+            interaction_navigation = final_url
+            warnings.append(
+                f"Page URL changed during interaction ({interaction_start_url} → {final_url}); "
+                "content may belong to a different view."
+            )
+        blocked_url = await tracker.check_ssrf(getattr(page, "url", None))
+        if blocked_url:
+            raise self._ssrf_failure(blocked_url)
+        if downloads:
+            dl_resp = await build_non_html_response(
+                page,
+                tracker,
+                response,
+                downloads,
+                download_event,
+                url,
+                options=options,
+                max_content_size=cfg.max_content_size,
+                timeout=cfg.timeout,
+                download_started=True,
+                page_deadline=loaded.page_deadline,
+                warnings=warnings,
+                skip_screenshot=True,
+            )
+            if dl_resp is not None:
+                dl_resp.actions_executed = outcome.actions_executed
+                dl_resp.solver_info = solver_info
+                if outcome.screenshot is not None:
+                    dl_resp.screenshot = outcome.screenshot
+                    dl_resp.screenshot_format = outcome.screenshot_format
+                return dl_resp
+        if len(outcome.html.encode("utf-8")) > cfg.max_content_size:
+            raise TransportFailure(
+                FetchErrorInfo("content_too_large", "rendered content exceeds maximum size", False)
+            )
+        xhr_responses = await tracker.finalize_xhr()
+        if outcome.snapshot_url is not None:
+            final_status, final_headers = outcome.snapshot_status, outcome.snapshot_headers
+        else:
+            final_status, final_headers = doc_status_and_headers(tracker, response)
+        if final_status is None and getattr(response, "status", None) == 407:
+            # Proxy auth failed and no page loaded: keep 407 so the client reports a proxy error.
+            _page_soup = BeautifulSoup(outcome.html, "lxml")
+            for _tag in _page_soup(["script", "style"]):
+                _tag.decompose()
+            if not _page_soup.get_text(" ", strip=True):
+                final_status = 407
+        # When a challenge clears in-place via AJAX without a document reload,
+        # clear stale pre-solve challenge status/WAF headers so downstream checks
+        # do not misclassify the unlocked DOM as still blocked.
+        if (
+            solver_info is not None
+            and solver_info.solved
+            and not loaded.unresolved_challenge
+            and final_headers is loaded.pre_solve_headers
+        ):
+            if final_status in {202, 203, 403, 429, 503}:
+                final_status = 200
+            if final_headers:
+                final_headers = {
+                    k: v
+                    for k, v in final_headers.items()
+                    if str(k).lower() not in WAF_CHALLENGE_HEADERS
+                }
+        return BrowserResponse(
+            url=final_url,
+            status_code=final_status,
+            html=outcome.html,
+            warnings=warnings,
+            confidence=ConfidenceReport(1.0, ()),
+            soup=outcome.soup,
+            screenshot=outcome.screenshot,
+            screenshot_format=outcome.screenshot_format,
+            actions_executed=outcome.actions_executed,
+            xhr_responses=xhr_responses,
+            headers=final_headers,
+            solver_info=solver_info,
+            interaction_navigation=interaction_navigation,
+        )
+
     async def _fetch_page_once(
         self,
         url: str,
@@ -907,17 +1219,23 @@ class BrowserFetcher:
         options: BrowserFetchOptions,
         proxy: ProxySettings | None = None,
         cookie_profile: CookieProfile | None = None,
-        page_timeout: float,
+        page_deadline: float,
         allow_solver: bool = False,
         on_solver_invoked: Callable[[], None] | None = None,
+        on_actions_started: Callable[[], None] | None = None,
+        certificate_error: str | None = None,
     ) -> BrowserResponse:
         """Open an isolated context, navigate, interact/expand, and capture rendered HTML."""
-        cfg = self.config
         warnings: list[str] = []
         effective_proxy = proxy if proxy is not None else self.proxy
         if effective_proxy is not None and effective_proxy.url and not geoip_available():
             warnings.append(GEOIP_MISSING_WARNING)
-        page_deadline = time.monotonic() + page_timeout
+        if certificate_error is not None:
+            sent = " The headers and cookies you passed were sent over this connection."
+            warnings.append(
+                f"Invalid TLS certificate ({certificate_error}); the page was loaded anyway."
+                + (sent if options.headers or cookie_profile is not None else "")
+            )
         tracker_ref: PageNetworkTracker | None = None
         try:
             async with self._open_isolated_page(
@@ -926,179 +1244,60 @@ class BrowserFetcher:
                 effective_proxy=effective_proxy,
                 cookie_profile=cookie_profile,
                 setup_timeout=max(5.0, page_deadline - time.monotonic()),
+                warnings=warnings,
+                ignore_https_errors=certificate_error is not None,
             ) as (page, tracker, downloads, download_event, has_auth_proxy):
                 tracker_ref = tracker
-                pre_challenge_html: str | None = None
-                async with asyncio.timeout(max(1.0, page_deadline - time.monotonic())):
-                    response, unresolved_challenge, weak_main, download_started = (
-                        await self._navigate_and_await_readiness(
-                            page,
-                            tracker,
-                            url,
-                            has_auth_proxy=has_auth_proxy,
-                            page_deadline=page_deadline,
-                        )
-                    )
-                    self._check_tracker_abort(tracker)
-                    blocked_url = await tracker.check_ssrf(getattr(page, "url", None))
-                    if blocked_url:
-                        raise self._ssrf_failure(blocked_url)
-                    non_html_resp = await build_non_html_response(
+                loaded = await self._load_page(
+                    page,
+                    tracker,
+                    downloads,
+                    download_event,
+                    url,
+                    options=options,
+                    effective_proxy=effective_proxy,
+                    has_auth_proxy=has_auth_proxy,
+                    page_deadline=page_deadline,
+                    warnings=warnings,
+                    allow_solver=allow_solver,
+                    on_solver_invoked=on_solver_invoked,
+                    certificate_error=certificate_error,
+                )
+                if isinstance(loaded, BrowserResponse):
+                    return loaded
+
+                interaction_start_url = urldefrag(page.url or url)[0]
+                async with asyncio.timeout(max(5.0, loaded.page_deadline - time.monotonic())):
+                    outcome = await self._run_page_interactions(
                         page,
                         tracker,
-                        response,
+                        loaded.response,
+                        url,
+                        options=options,
+                        page_deadline=loaded.page_deadline,
+                        unresolved_challenge=loaded.unresolved_challenge,
+                        weak_main=loaded.weak_main,
+                        warnings=warnings,
+                        on_actions_started=on_actions_started,
+                    )
+                    return await self._capture_result(
+                        page,
+                        tracker,
                         downloads,
                         download_event,
                         url,
                         options=options,
-                        max_content_size=cfg.max_content_size,
-                        timeout=cfg.timeout,
-                        download_started=download_started,
-                        page_deadline=page_deadline,
+                        loaded=loaded,
+                        outcome=outcome,
+                        interaction_start_url=interaction_start_url,
                         warnings=warnings,
                     )
-                    if non_html_resp is not None:
-                        return non_html_resp
-
-                    if not unresolved_challenge and allow_solver:
-                        pre_probe = await in_page_metrics(page)
-                        if pre_probe["text"] < 600:
-                            pre_challenge_html = await page.content()
-                            pre_status, pre_headers = doc_status_and_headers(tracker, response)
-                            pre_report = apply_waf_header_downgrade(
-                                analyze_html(pre_challenge_html),
-                                pre_headers,
-                                status_code=pre_status,
-                                threshold=cfg.confidence_threshold,
-                            )
-                            if pre_report.challenge:
-                                unresolved_challenge = True
-
-                solver_info: SolverAttemptInfo | None = None
-                pre_solve_headers_ref = tracker.last_document_headers
-                if unresolved_challenge and allow_solver and self.solver_chain is not None:
-                    unresolved_challenge, solver_info = await self._solve_challenge_in_page(
-                        page,
-                        tracker,
-                        response,
-                        effective_proxy=effective_proxy,
-                        warnings=warnings,
-                        pre_html=pre_challenge_html,
-                        persist_clearance=options.persist_clearance,
-                    )
-                    if solver_info is not None and on_solver_invoked is not None:
-                        on_solver_invoked()
-                    post_budget = min(cfg.timeout, 30.0) if not unresolved_challenge else min(cfg.timeout, 15.0)
-                    if not unresolved_challenge:
-                        weak_main = False
-                    page_deadline = time.monotonic() + post_budget
-
-                interaction_timeout = max(5.0, page_deadline - time.monotonic())
-                interaction_start_url = urldefrag(page.url or url)[0]
-                async with asyncio.timeout(interaction_timeout):
-                    outcome = await self._run_page_interactions(
-                        page,
-                        tracker,
-                        response,
-                        url,
-                        options=options,
-                        page_deadline=page_deadline,
-                        unresolved_challenge=unresolved_challenge,
-                        weak_main=weak_main,
-                        warnings=warnings,
-                    )
-                    final_url = outcome.snapshot_url or page.url or url
-                    if tracker.prefetch_blocked:
-                        logger.debug("Blocked %d prefetch requests", tracker.prefetch_blocked)
-                    interaction_navigation = None
-                    if urldefrag(final_url)[0] != interaction_start_url:
-                        interaction_navigation = final_url
-                        warnings.append(
-                            f"Page URL changed during interaction ({interaction_start_url} → {final_url}); "
-                            "content may belong to a different view."
-                        )
-                    blocked_url = await tracker.check_ssrf(getattr(page, "url", None))
-                    if blocked_url:
-                        raise self._ssrf_failure(blocked_url)
-                    if downloads:
-                        dl_resp = await build_non_html_response(
-                            page,
-                            tracker,
-                            response,
-                            downloads,
-                            download_event,
-                            url,
-                            options=options,
-                            max_content_size=cfg.max_content_size,
-                            timeout=cfg.timeout,
-                            download_started=True,
-                            page_deadline=page_deadline,
-                            warnings=warnings,
-                            skip_screenshot=True,
-                        )
-                        if dl_resp is not None:
-                            dl_resp.actions_executed = outcome.actions_executed
-                            dl_resp.solver_info = solver_info
-                            if outcome.screenshot is not None:
-                                dl_resp.screenshot = outcome.screenshot
-                                dl_resp.screenshot_format = outcome.screenshot_format
-                            return dl_resp
-                    if len(outcome.html.encode("utf-8")) > cfg.max_content_size:
-                        raise TransportFailure(
-                            FetchErrorInfo("content_too_large", "rendered content exceeds maximum size", True)
-                        )
-                    xhr_responses = await tracker.finalize_xhr()
-                    if outcome.snapshot_url is not None:
-                        final_status, final_headers = outcome.snapshot_status, outcome.snapshot_headers
-                    else:
-                        final_status, final_headers = doc_status_and_headers(tracker, response)
-                    if final_status is None and getattr(response, "status", None) == 407:
-                        # Proxy auth failed and no page loaded: keep 407 so the client reports a proxy error.
-                        _page_soup = BeautifulSoup(outcome.html, "lxml")
-                        for _tag in _page_soup(["script", "style"]):
-                            _tag.decompose()
-                        if not _page_soup.get_text(" ", strip=True):
-                            final_status = 407
-                    # When a challenge clears in-place via AJAX without a document reload,
-                    # clear stale pre-solve challenge status/WAF headers so downstream checks
-                    # do not misclassify the unlocked DOM as still blocked.
-                    if (
-                        solver_info is not None
-                        and solver_info.solved
-                        and not unresolved_challenge
-                        and final_headers is pre_solve_headers_ref
-                    ):
-                        if final_status in {202, 203, 403, 429, 503}:
-                            final_status = 200
-                        if final_headers:
-                            final_headers = {
-                                k: v
-                                for k, v in final_headers.items()
-                                if str(k).lower() not in WAF_CHALLENGE_HEADERS
-                            }
-                    return BrowserResponse(
-                        url=final_url,
-                        status_code=final_status,
-                        html=outcome.html,
-                        warnings=warnings,
-                        confidence=ConfidenceReport(1.0, ()),
-                        soup=outcome.soup,
-                        screenshot=outcome.screenshot,
-                        screenshot_format=outcome.screenshot_format,
-                        actions_executed=outcome.actions_executed,
-                        xhr_responses=xhr_responses,
-                        headers=final_headers,
-                        solver_info=solver_info,
-                        interaction_navigation=interaction_navigation,
-                    )
-        except TransportFailure:
+        except (TransportFailure, _InvalidCertificate):
             raise
         except TimeoutError as exc:
             if tracker_ref is not None and tracker_ref.ssrf_blocked_url:
                 raise self._ssrf_failure(tracker_ref.ssrf_blocked_url) from exc
-            raise TransportFailure(
-                FetchErrorInfo("browser_timeout", "browser navigation timed out", True, type(exc).__name__)
-            ) from exc
+            raise self._timeout_failure(type(exc).__name__) from exc
         except Exception as exc:
             if tracker_ref is not None:
                 blocked_url = await tracker_ref.check_ssrf()

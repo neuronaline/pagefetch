@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
+import traceback
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -25,7 +28,7 @@ from .constants import BLOCKED_STATUS_CODES, RETRYABLE_STATUS_CODES
 from .cookies import CookiePool, CookieSession, parse_cookie_pool
 from .exceptions import PageFetchError, ProxyConfigurationError, TransportFailure
 from .fetching.actions import normalize_actions
-from .fetching.capture import BrowserFetchOptions
+from .fetching.capture import BrowserFetchOptions, BrowserResponse
 from .fetching.manager import TransportManager
 from .fetching.policy import HostPolicy
 from .models import FetchErrorInfo, FetchResult, PageAction
@@ -34,19 +37,22 @@ from .processing.challenges import (
     has_waf_challenge_header,
     looks_like_waf_challenge,
 )
-from .processing.detector import analyze_html, apply_waf_header_downgrade
+from .processing.detector import ConfidenceReport, analyze_html, apply_waf_header_downgrade
 from .processing.pipeline import build_html_result
 from .proxy import ProxySettings
 from .proxy.providers import bump_domain_session
 from .solver import resolve_solver_chain
 from .utils.durations import parse_duration
 from .utils.headers import merge_headers
+from .utils.offload import run_parsing
 from .utils.urls import async_is_safe_host, normalize_url, registrable_host, validate_url
 
 logger = logging.getLogger("pagefetch")
 
 _UNSET: Any = object()
 _CACHE_CLOSE_TIMEOUT = 1.0
+# Query strings can carry tokens; they stay out of logged tracebacks.
+_QUERY_RE = re.compile(r"\?[^\s\"'<>)]+")
 
 
 def _mapping_cache_token(mapping: dict[str, str], *, lower_keys: bool = False) -> str:
@@ -60,6 +66,31 @@ def _coerce_cookie_pool(cookies: Any) -> CookiePool | None:
         return None
     pool = cookies if isinstance(cookies, CookiePool) else parse_cookie_pool(cookies)
     return pool if pool else None
+
+
+@dataclass(slots=True)
+class _FetchRequest:
+    """The options of one ``fetch`` / ``fetch_many`` call, with its inputs normalized once."""
+
+    structure: bool
+    screenshot: Literal["none", "viewport", "full"]
+    screenshot_format: Literal["png", "jpeg"]
+    proxy: Literal["none", "custom", "decodo", "byteful"] | None
+    proxy_country: str | None
+    headers: dict[str, str] | None
+    cookies: Any
+    actions: Any
+    capture_xhr: bool | str | Sequence[str]
+    expand: bool | None
+    use_cache: bool
+    cache_ttl: str | int | None
+    raise_on_error: bool | None
+
+    def __post_init__(self) -> None:
+        self.actions = normalize_actions(self.actions) if self.actions else None
+        self.cookies = _coerce_cookie_pool(self.cookies)
+        if self.headers is not None:
+            self.headers = _normalize_headers_input(self.headers)
 
 
 class PageFetch:
@@ -86,7 +117,7 @@ class PageFetch:
         raise_on_error: bool = False,
         headers: dict[str, str] | None = None,
         cookies: Any = None,
-        solver: str | Sequence[str] = "auto",
+        solver: str | Sequence[str] | None = None,
     ) -> None: ...
 
     def __init__(
@@ -133,6 +164,8 @@ class PageFetch:
         else:
             self.config = PageFetchConfig(**core_kwargs)
 
+        if self.config.allow_private_network:
+            logger.warning("allow_private_network is on: SSRF protection is disabled")
         self._cookie_pool: CookiePool = self.config.build_cookie_pool()
         self._solver_chain = resolve_solver_chain(self.config)
         self._policy = HostPolicy(request_pacing=self.config.request_pacing)
@@ -148,6 +181,8 @@ class PageFetch:
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None
         self._active_ops = 0
+        # Set by the command line to keep each batch result as soon as it is finished.
+        self._on_result: Callable[[FetchResult], None] | None = None
         self._drain_event = asyncio.Event()
         self._drain_event.set()
         self._startup_warnings: list[str] = []
@@ -339,7 +374,7 @@ class PageFetch:
             )
             if code == "captcha_detected" and suggest_solver:
                 hint += (
-                    ", or set CAPSOLVER_API_KEY / TWOCAPTCHA_API_KEY for automatic solving"
+                    ', or enable paid solving with solver="auto" and CAPSOLVER_API_KEY / TWOCAPTCHA_API_KEY'
                 )
         return FetchErrorInfo(
             code=code,
@@ -375,25 +410,22 @@ class PageFetch:
         DOM summary and/or ``screenshot="viewport"`` / ``"full"`` to capture a
         screenshot alongside the rendered Markdown and raw HTML.
         """
-        normalized_actions = normalize_actions(actions) if actions else None
-        per_call_pool = _coerce_cookie_pool(cookies)
-        norm_headers = _normalize_headers_input(headers) if headers is not None else None
-        return await self._fetch_one(
-            url,
+        request = _FetchRequest(
             structure=structure,
             screenshot=screenshot,
             screenshot_format=screenshot_format,
             proxy=proxy,
             proxy_country=proxy_country,
-            norm_headers=norm_headers,
-            per_call_pool=per_call_pool,
-            normalized_actions=normalized_actions,
+            headers=headers,
+            cookies=cookies,
+            actions=actions,
             capture_xhr=capture_xhr,
             expand=expand,
             use_cache=use_cache,
             cache_ttl=cache_ttl,
             raise_on_error=raise_on_error,
         )
+        return await self._fetch_one(url, request)
 
     async def fetch_many(
         self,
@@ -413,42 +445,45 @@ class PageFetch:
         cache_ttl: str | int | None = None,
         raise_on_error: bool | None = None,
     ) -> list[FetchResult]:
-        """Fetch unique URLs concurrently while preserving input order."""
+        """Fetch unique URLs concurrently while preserving input order.
+
+        Every address gets its result in the list: ``raise_on_error`` does not apply here.
+        Invalid shared parameters raise ``ValueError`` before anything is loaded.
+        """
+        if proxy is not None:
+            self._validate_proxy(proxy)
+        if proxy_country is not None:
+            normalize_proxy_country(proxy_country)
+        if cache_ttl is not None:
+            try:
+                parse_duration(cache_ttl)
+            except TypeError as exc:
+                raise ValueError(f"Invalid cache_ttl: {exc}") from exc
         ordered = list(urls)
         unique = list(dict.fromkeys(ordered))
-        normalized_actions = normalize_actions(actions) if actions else None
-        shared_call_pool = _coerce_cookie_pool(cookies)
-        norm_headers = _normalize_headers_input(headers) if headers is not None else None
+        request = _FetchRequest(
+            structure=structure,
+            screenshot=screenshot,
+            screenshot_format=screenshot_format,
+            proxy=proxy,
+            proxy_country=proxy_country,
+            headers=headers,
+            cookies=cookies,
+            actions=actions,
+            capture_xhr=capture_xhr,
+            expand=expand,
+            use_cache=use_cache,
+            cache_ttl=cache_ttl,
+            raise_on_error=False,
+        )
         fanout_sem = asyncio.Semaphore(self.config.concurrency * 2)
-        fallback_proxy = self.config.proxy if proxy is None else str(proxy)
 
         async def run_one(item: str) -> FetchResult:
             async with fanout_sem:
-                try:
-                    return await self._fetch_one(
-                        item,
-                        structure=structure,
-                        screenshot=screenshot,
-                        screenshot_format=screenshot_format,
-                        proxy=proxy,
-                        proxy_country=proxy_country,
-                        norm_headers=norm_headers,
-                        per_call_pool=shared_call_pool,
-                        normalized_actions=normalized_actions,
-                        capture_xhr=capture_xhr,
-                        expand=expand,
-                        use_cache=use_cache,
-                        cache_ttl=cache_ttl,
-                        raise_on_error=raise_on_error,
-                    )
-                except PageFetchError as exc:
-                    return FetchResult(
-                        url=str(item),
-                        success=False,
-                        proxy_provider=fallback_proxy,
-                        error=exc.error,
-                        fetched_at=datetime.now(UTC),
-                    )
+                result = await self._fetch_one(item, request)
+            if self._on_result is not None:
+                self._on_result(result)
+            return result
 
         fetched = await asyncio.gather(*(run_one(item) for item in unique))
         by_url = dict(zip(unique, fetched, strict=True))
@@ -462,50 +497,35 @@ class PageFetch:
             results.append(result)
         return results
 
-    async def _fetch_one(
-        self,
-        url: str,
-        *,
-        structure: bool,
-        screenshot: Literal["none", "viewport", "full"],
-        screenshot_format: Literal["png", "jpeg"],
-        proxy: Literal["none", "custom", "decodo", "byteful"] | None,
-        proxy_country: str | None,
-        norm_headers: dict[str, str] | None,
-        per_call_pool: CookiePool | None,
-        normalized_actions: list[PageAction] | None,
-        capture_xhr: bool | str | Sequence[str],
-        expand: bool | None,
-        use_cache: bool,
-        cache_ttl: str | int | None,
-        raise_on_error: bool | None,
-    ) -> FetchResult:
+    async def _fetch_one(self, url: str, request: _FetchRequest) -> FetchResult:
+        proxy_country = request.proxy_country
         if proxy_country is not None:
             proxy_country = normalize_proxy_country(proxy_country)
-        effective_expand = self.config.expand if expand is None else bool(expand)
-        selected_proxy = self.config.proxy if proxy is None else proxy
-        should_raise = self.config.raise_on_error if raise_on_error is None else raise_on_error
-        bypass_cache = not use_cache or bool(normalized_actions)
+        effective_expand = self.config.expand if request.expand is None else bool(request.expand)
+        selected_proxy = self.config.proxy if request.proxy is None else request.proxy
+        should_raise = self.config.raise_on_error if request.raise_on_error is None else request.raise_on_error
+        bypass_cache = not request.use_cache or bool(request.actions)
 
-        merged_headers = merge_headers(self.config.headers, norm_headers)
+        merged_headers = merge_headers(self.config.headers, request.headers)
         fetch_options = BrowserFetchOptions(
-            actions=normalized_actions,
-            capture_xhr=capture_xhr,
+            actions=request.actions,
+            capture_xhr=request.capture_xhr,
             headers=merged_headers if merged_headers else None,
             expand=effective_expand,
-            screenshot=screenshot,
-            screenshot_format=screenshot_format,
+            screenshot=request.screenshot,
+            screenshot_format=request.screenshot_format,
             screenshot_max_bytes=self.config.screenshot_max_bytes,
-            persist_clearance=(per_call_pool is None or per_call_pool.is_empty),
+            persist_clearance=(request.cookies is None or request.cookies.is_empty),
+            tag_refs=request.structure,
         )
 
         op_cache_settings: dict[str, Any] = {}
-        if structure:
+        if request.structure:
             op_cache_settings["structure"] = True
-        if norm_headers:
-            op_cache_settings["req_headers"] = _mapping_cache_token(norm_headers, lower_keys=True)
-        if capture_xhr:
-            op_cache_settings["capture_xhr"] = repr(capture_xhr)
+        if request.headers:
+            op_cache_settings["req_headers"] = _mapping_cache_token(request.headers, lower_keys=True)
+        if request.capture_xhr:
+            op_cache_settings["capture_xhr"] = repr(request.capture_xhr)
         if effective_expand:
             op_cache_settings["expand"] = True
         if proxy_country is not None:
@@ -513,13 +533,13 @@ class PageFetch:
 
         async def transport(normalized_url: str) -> FetchResult:
             await self._policy.pace(normalized_url)
-            cookie_session = self._make_cookie_session(normalized_url, per_call_pool)
+            cookie_session = self._make_cookie_session(normalized_url, request.cookies)
             return await self._fetch_browser(
                 normalized_url,
                 selected_proxy,
                 options=fetch_options,
                 cookie_session=cookie_session,
-                structure=structure,
+                structure=request.structure,
                 proxy_country=proxy_country,
             )
 
@@ -527,12 +547,12 @@ class PageFetch:
             url=url,
             proxy=selected_proxy,
             use_cache=not bypass_cache,
-            cache_ttl=cache_ttl,
+            cache_ttl=request.cache_ttl,
             should_raise=should_raise,
             cache_settings=self._cache_settings(**op_cache_settings),
-            requested_screenshot=screenshot != "none",
+            requested_screenshot=request.screenshot != "none",
             transport=transport,
-            per_call_cookies=per_call_pool,
+            per_call_cookies=request.cookies,
         )
 
     def _cache_settings(self, **operation_settings: Any) -> dict[str, Any]:
@@ -543,6 +563,7 @@ class PageFetch:
             "block_level": self.config.block_level,
             "cleaning_level": self.config.cleaning_level,
             "confidence_threshold": self.config.confidence_threshold,
+            "hidden_text": self.config.hidden_text,
             "proxy_country": self.config.proxy_country,
         }
         if self.config.headers:
@@ -571,8 +592,10 @@ class PageFetch:
             has_proxy = bool(effective_proxy and effective_proxy != "none")
             parsed = validate_url(url, check_ssrf=False)
             normalized_url = normalize_url(url, parsed=parsed)
-            if parsed.hostname and not await async_is_safe_host(
-                parsed.hostname, resolve_dns=not has_proxy
+            if (
+                parsed.hostname
+                and not self.config.allow_private_network
+                and not await async_is_safe_host(parsed.hostname, resolve_dns=not has_proxy)
             ):
                 raise ValueError(
                     "URL points to a restricted local or private network address (SSRF protection)"
@@ -621,9 +644,10 @@ class PageFetch:
                 normalized_url, proxy=proxy, settings=effective_cache_settings
             )
             warnings = list(self._startup_warnings)
-            if self._cache and use_cache:
+            # Screenshots are not stored, so a request for one always loads the page.
+            if self._cache and use_cache and not requested_screenshot:
                 try:
-                    cached = await self._cache.get(cache_key, requested_screenshot=requested_screenshot)
+                    cached = await self._cache.get(cache_key)
                     if cached and not self._uncacheable(cached):
                         cached.duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
                         logger.debug("cache hit for %s", normalized_url)
@@ -646,7 +670,7 @@ class PageFetch:
             except TransportFailure as exc:
                 result = self._finish_error(
                     url=normalized_url,
-                    proxy=proxy,
+                    proxy=exc.route or proxy,
                     error=exc.error,
                     status_code=exc.status_code,
                     started_at=started_at,
@@ -655,6 +679,11 @@ class PageFetch:
                 if getattr(exc, "actions_executed", None) is not None:
                     result.actions_executed = exc.actions_executed
             except Exception as exc:
+                logger.error(
+                    "unexpected error while fetching %s\n%s",
+                    urlsplit(normalized_url).hostname,
+                    _QUERY_RE.sub("?...", "".join(traceback.format_exception(exc))),
+                )
                 result = self._finish_error(
                     url=normalized_url,
                     proxy=proxy,
@@ -699,13 +728,11 @@ class PageFetch:
         )
         active_session = cookie_session or self._make_cookie_session(url)
 
-        def _retry_proxy_resolver(attempt: int) -> ProxySettings:
+        def _retry_proxy_resolver(_attempt: int) -> ProxySettings:
             bump_domain_session(registrable_host(url) or url)
             return ProxySettings(
                 provider=proxy,
-                url=self._transports.resolve_proxy_url(
-                    proxy, url, salt=f"r{attempt}", proxy_country=proxy_country
-                ),
+                url=self._transports.resolve_proxy_url(proxy, url, proxy_country=proxy_country),
             )
 
         async def _invoke_fetcher(
@@ -722,74 +749,100 @@ class PageFetch:
                 cookie_rotator=active_session.rotate,
             )
 
-        direct_browser_fallback_warning: str | None = None
+        # What the page was really loaded through: "none" for a bypassed or abandoned proxy.
+        route = proxy_settings.provider
         try:
-            response = await _invoke_fetcher(fetcher, proxy_settings, _retry_proxy_resolver)
-        except TransportFailure as exc:
-            if proxy_settings.url and exc.error and exc.error.code in {"proxy_forbidden", "proxy_error"}:
+            try:
+                response = await _invoke_fetcher(fetcher, proxy_settings, _retry_proxy_resolver)
+            except TransportFailure as exc:
+                if (
+                    not proxy_settings.url
+                    or exc.actions_started
+                    or exc.error.code not in {"proxy_forbidden", "proxy_error"}
+                ):
+                    raise
                 logger.warning(
                     "Browser proxy failed with %s (%s); retrying %s directly without proxy",
                     exc.error.code,
                     exc.error.message,
-                    url,
+                    urlsplit(url).hostname,
                 )
                 direct_proxy_settings, direct_fetcher = await self._transports.get_browser_fetcher("none", url)
+                route = "none"
                 response = await _invoke_fetcher(direct_fetcher, direct_proxy_settings, None)
-                direct_browser_fallback_warning = (
+                response.warnings.append(
                     "Browser proxy rejected connection to target host; fetched directly without proxy."
                 )
             else:
-                raise
+                if proxy != "none" and route == "none":
+                    response.warnings.append(
+                        "Proxy bypassed for a .gov or .mil address: the page was loaded directly, "
+                        "from this machine's IP address."
+                    )
+            return await self._build_result(url, response, route, active_session, structure=structure)
+        except TransportFailure as exc:
+            exc.route = route
+            raise
 
-        non_html_result = self._transports.extract_browser_document(
-            url=url,
-            response=response,
-            proxy=proxy,
-            cookie_session=active_session,
-        )
-        if non_html_result is not None:
-            if (
-                direct_browser_fallback_warning
-                and direct_browser_fallback_warning not in non_html_result.warnings
-            ):
-                non_html_result.warnings.append(direct_browser_fallback_warning)
-            return non_html_result
+    async def _build_result(
+        self,
+        url: str,
+        response: BrowserResponse,
+        route: str,
+        active_session: CookieSession,
+        *,
+        structure: bool,
+    ) -> FetchResult:
+        """Turn a loaded page or document into a result and settle its cookie session."""
+        if response.raw_content is not None:
+            # Always in a thread: a small PDF can take as long to read as a large page.
+            document = await asyncio.to_thread(
+                self._transports.extract_browser_document,
+                url=url,
+                response=response,
+                proxy=route,
+                cookie_session=active_session,
+            )
+            if document is not None:
+                return document
 
-        raw_soup = response.soup if response.soup is not None else BeautifulSoup(response.html, "lxml")
-        base_report = (
-            response.confidence
-            if response.confidence is not None
-            else analyze_html(response.html, soup=raw_soup)
-        )
-        report = apply_waf_header_downgrade(
-            base_report,
-            response.headers,
-            status_code=response.status_code,
-            threshold=self.config.confidence_threshold,
-        )
-        result = build_html_result(
-            original_url=url,
-            final_url=response.url,
-            status_code=response.status_code,
-            html=response.html,
-            content_type="text/html",
-            encoding="utf-8",
-            proxy=proxy,
-            method="browser",
-            cleaning_level=self.config.cleaning_level,
-            response_headers=response.headers,
-            soup=raw_soup,
-            confidence=report,
-            include_structure=structure,
-        )
+        def _parse() -> tuple[ConfidenceReport, FetchResult]:
+            raw_soup = response.soup if response.soup is not None else BeautifulSoup(response.html, "lxml")
+            base_report = (
+                response.confidence
+                if response.confidence is not None
+                else analyze_html(response.html, soup=raw_soup)
+            )
+            report = apply_waf_header_downgrade(
+                base_report,
+                response.headers,
+                status_code=response.status_code,
+                threshold=self.config.confidence_threshold,
+            )
+            return report, build_html_result(
+                original_url=url,
+                final_url=response.url,
+                status_code=response.status_code,
+                html=response.html,
+                content_type="text/html",
+                encoding="utf-8",
+                proxy=route,
+                method="browser",
+                cleaning_level=self.config.cleaning_level,
+                hidden_text=self.config.hidden_text,
+                response_headers=response.headers,
+                soup=raw_soup,
+                confidence=report,
+                include_structure=structure,
+            )
+
+        report, result = await run_parsing(len(response.html), _parse)
         result.screenshot = response.screenshot
         result.screenshot_format = response.screenshot_format
         result.actions_executed = response.actions_executed
         result.xhr_responses = response.xhr_responses
         result.solver_info = response.solver_info
         result.warnings.extend(response.warnings)
-        if direct_browser_fallback_warning and direct_browser_fallback_warning not in result.warnings:
-            result.warnings.append(direct_browser_fallback_warning)
         if response.interaction_navigation is not None and result.content_confidence is not None:
             # Content may belong to a different view than the requested URL; warn, don't retry.
             result.content_confidence = min(result.content_confidence, 0.6)
@@ -830,6 +883,7 @@ class PageFetch:
                 is_waf = looks_like_waf_challenge(
                     (response.html or "").encode("utf-8", errors="ignore"),
                     response.headers,
+                    status_code=effective_status,
                 )
                 is_block = effective_status in BLOCKED_STATUS_CODES or is_waf
                 active_session.finalize(success=False, blocked=is_block)
@@ -864,6 +918,9 @@ class PageFetch:
             active_session.finalize(success=True)
             if report.score < self.config.confidence_threshold:
                 result.warnings.append("Rendered content may still be incomplete.")
+        if result.success and not (result.markdown or "").strip() and not (result.text or "").strip():
+            result.success = False
+            result.error = FetchErrorInfo("empty_content", "the page has no readable content", True)
         return result
 
     @staticmethod
@@ -883,7 +940,7 @@ class PageFetch:
         md_stripped = (result.markdown or "").strip()
         txt_stripped = (result.text or "").strip()
         conf = result.content_confidence
-        if conf is not None and conf < 0.25 and not md_stripped and not txt_stripped:
+        if conf is not None and conf < 0.25:
             return True
         host = (urlsplit(result.final_url or result.url).hostname or "").lower().removeprefix("www.")
         bodies = [b.lower().strip("./").removeprefix("www.") for b in (md_stripped, txt_stripped) if b]

@@ -471,7 +471,8 @@ class CookiePool:
                 return
             failures = self._failure_counts.get(profile_id, 0) + 1
             self._failure_counts[profile_id] = failures
-            duration = min(cooldown_seconds * (2 ** (failures - 1)), 1800.0)
+            # Doubles per failure up to half an hour; a longer configured cooldown is kept as it is.
+            duration = min(cooldown_seconds * 2 ** min(failures - 1, 10), max(1800.0, cooldown_seconds))
             self._cooldown_until[profile_id] = now_mono + duration
             for site, pid in list(self._sticky_by_site.items()):
                 if pid == profile_id:
@@ -871,6 +872,11 @@ def _looks_like_explicit_filepath(value: str) -> bool:
     return False
 
 
+def _is_browser_cookie(entry: Any) -> bool:
+    """Return True for one cookie in browser format, as opposed to a ``{name: value}`` mapping."""
+    return isinstance(entry, Mapping) and "name" in entry and "value" in entry
+
+
 def _parse_single_source(source: Any) -> list[CookieProfile]:
     if source is None:
         return []
@@ -888,6 +894,9 @@ def _parse_single_source(source: Any) -> list[CookieProfile]:
                 f"Unsupported cookies input of type {type(source).__name__}; expected dict, CookiePool, "
                 "CookieProfile, Cookie header str, Path, or Sequence of profiles"
             )
+        if _is_browser_cookie(source):
+            record = _record_from_cookie_mapping(source)
+            return [CookieProfile.from_records((record,))] if record else []
         recs = [
             CookieRecord(name=str(k).strip(), value=str(v).strip())
             for k, v in source.items()
@@ -919,6 +928,9 @@ def _parse_single_source(source: Any) -> list[CookieProfile]:
             return []
         if all(isinstance(x, CookieRecord) for x in items):
             return [CookieProfile.from_records(items)]
+        if all(_is_browser_cookie(x) for x in items):
+            records = [record for x in items if (record := _record_from_cookie_mapping(x))]
+            return [CookieProfile.from_records(records)] if records else []
 
         # Backwards compatibility: list of simple "k=v" pairs (e.g. CLI --cookie a=1 --cookie b=2)
         if all(

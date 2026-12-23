@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pagefetch"
-version = "1.0.3"
+version = "1.1.0"
 description = "Asynchronous Camoufox-powered web scraping and content extraction library"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -39,7 +39,7 @@ dependencies = [
   "camoufox[geoip]>=0.5.11,<1",
   "lxml>=5.2,<6",
   "platformdirs>=4.2,<5",
-  "pypdf>=5.0,<6",
+  "pypdf>=6.21.4,<8",
   "pyyaml>=6.0,<7",
   "tldextract>=5.1,<6",
 ]

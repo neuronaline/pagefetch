@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-CREDENTIAL_HEADERS: frozenset[str] = frozenset(
-    {"authorization", "cookie", "proxy-authorization"}
+# Headers any browser sends to every host. Everything else a caller supplies is meant for the target.
+GENERAL_HEADERS: frozenset[str] = frozenset(
+    {"accept", "accept-language", "user-agent", "referer", "dnt", "sec-gpc", "cache-control", "pragma"}
 )
 
 

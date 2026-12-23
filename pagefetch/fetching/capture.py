@@ -23,7 +23,9 @@ from ..processing.pipeline import (
     parse_content_type,
 )
 from ..utils.headers import header_value
+from ..utils.offload import run_parsing
 from ..utils.urls import registrable_host
+from .expander import mark_hidden_text
 from .interception import PageNetworkTracker
 from .readiness import wait_for_stability
 
@@ -42,6 +44,8 @@ class BrowserFetchOptions:
     screenshot_format: str = "png"
     screenshot_max_bytes: int = 50 * 1024 * 1024
     persist_clearance: bool = True
+    # Number the interactive elements before the page is captured (for ``structure``).
+    tag_refs: bool = False
 
     def __post_init__(self) -> None:
         if self.screenshot not in VALID_SCREENSHOT_MODES:
@@ -378,11 +382,16 @@ async def include_same_site_frames(
     html: str,
     main_url: str,
     warnings: list[str],
-) -> str:
-    """Inline up to three same-site iframe documents when the main frame has weak content."""
+    soup: BeautifulSoup | None = None,
+) -> tuple[str, BeautifulSoup | None]:
+    """Inline up to three same-site iframe documents when the main frame has weak content.
+
+    *soup* is the parsed form of *html* when the caller has one; both are returned updated.
+    """
     if len(page.frames) <= 1:
-        return html
-    soup = BeautifulSoup(html, "lxml")
+        return html, soup
+    if soup is None:
+        soup = await run_parsing(len(html), BeautifulSoup, html, "lxml")
     main_site = registrable_host(main_url)
     matched_iframes: set[int] = set()
     frame_count = 0
@@ -401,6 +410,7 @@ async def include_same_site_frames(
         if not frame_url or (not is_srcdoc and registrable_host(frame_url) != main_site):
             continue
         try:
+            await mark_hidden_text(frame)
             content = await frame.content()
             if not content:
                 continue
@@ -431,4 +441,4 @@ async def include_same_site_frames(
                 break
         except Exception:
             warnings.append("Same-domain iframe could not be accessed.")
-    return str(soup)
+    return await run_parsing(len(html), str, soup), soup

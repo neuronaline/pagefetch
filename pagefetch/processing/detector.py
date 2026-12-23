@@ -13,6 +13,7 @@ from bs4.element import CData, TemplateString
 from .challenges import (
     CHALLENGE_DOM_TOKENS as CHALLENGE_DOM_PATTERNS,
     STRONG_CHALLENGE_PHRASES as STRONG_CHALLENGE_PATTERNS,
+    PASSIVE_CAPTCHA_WIDGET_SELECTORS,
     WEAK_CHALLENGE_PHRASES as WEAK_CHALLENGE_PATTERNS,
     has_waf_challenge_header,
 )
@@ -49,10 +50,10 @@ FRAMEWORK_PATTERNS = (
 PLACEHOLDER_PATTERNS = ("loading...", "loading…", "skeleton", "spinner", "please wait")
 WALL_PATTERNS = ("sign in to continue", "log in to continue", "consent required", "accept cookies to continue")
 
-_CHALLENGE_DOM_RE = re.compile(
-    "|".join(re.escape(pattern) for pattern in CHALLENGE_DOM_PATTERNS),
-    re.IGNORECASE,
-)
+# DOM tokens of captcha widgets that ordinary forms embed.
+_PASSIVE_WIDGET_TOKENS = frozenset(selector.lstrip(".") for selector in PASSIVE_CAPTCHA_WIDGET_SELECTORS)
+_FILLABLE_INPUT_TYPES = frozenset({"", "text", "email", "password", "tel", "url", "number"})
+_HIDDEN_STYLE_RE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.IGNORECASE)
 _FRAMEWORK_RE = re.compile(
     "|".join(re.escape(pattern) for pattern in FRAMEWORK_PATTERNS),
     re.IGNORECASE,
@@ -290,6 +291,20 @@ def _score_positive_signals(
     return score, title_overlap
 
 
+def _has_fillable_form(soup: BeautifulSoup) -> bool:
+    """Return True when a form asks the visitor to type or choose something."""
+    for field in soup.select("form input, form textarea, form select"):
+        if field.name == "input" and str(field.get("type") or "").lower() not in _FILLABLE_INPUT_TYPES:
+            continue
+        if any(
+            tag.has_attr("hidden") or _HIDDEN_STYLE_RE.search(str(tag.get("style") or ""))
+            for tag in (field, *field.parents)
+        ):
+            continue
+        return True
+    return False
+
+
 def _classify_and_penalize(
     html: str,
     soup: BeautifulSoup,
@@ -320,7 +335,15 @@ def _classify_and_penalize(
         any(pattern in lowered_text for pattern in STRONG_CHALLENGE_PATTERNS)
         and (text_len < 400 or not (bool(signals.paragraphs) or bool(signals.semantic)))
     )
-    dom_challenge = bool(_CHALLENGE_DOM_RE.search(html)) and not has_substantive_content
+    # Plain substring tests: a case-insensitive regex holds the interpreter for ~0.1 s on large pages.
+    lowered_html = html.lower()
+    dom_markers = {marker for marker in CHALLENGE_DOM_PATTERNS if marker.lower() in lowered_html}
+    # A captcha widget inside a form to fill in (login, sign-up) guards the form, not the page.
+    dom_challenge = (
+        bool(dom_markers)
+        and not has_substantive_content
+        and not (dom_markers <= _PASSIVE_WIDGET_TOKENS and _has_fillable_form(soup))
+    )
     weak_hits = sum(pattern in lowered_text for pattern in WEAK_CHALLENGE_PATTERNS)
     weak_title = any(
         normalized_title == pattern or normalized_title.startswith(f"{pattern} |")

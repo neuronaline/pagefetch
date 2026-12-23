@@ -56,4 +56,10 @@ class TransportFailure(Exception):
     def __init__(self, error: FetchErrorInfo, *, status_code: int | None = None) -> None:
         self.error = error
         self.status_code = status_code
+        # Set when page actions had already run: the caller must not repeat the request.
+        self.actions_started = False
+        # The proxy provider the failed request really used; ``None`` when it is the requested one.
+        self.route: str | None = None
+        # A lower retry limit than the configured one, for errors that rarely pass.
+        self.max_retries: int | None = None
         super().__init__(error.message)

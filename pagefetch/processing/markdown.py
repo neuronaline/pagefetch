@@ -19,6 +19,12 @@ _INLINE_TAGS = {
     "q", "samp", "time", "var", "u", "ins", "bdi", "bdo", "label", "button",
 }
 
+_SKIPPED_TAGS = {"script", "style", "template", "head", "noscript", "svg", "datalist"}
+
+
+# Each level costs several stack frames; real pages stay far below this.
+_MAX_DEPTH = 150
+
 
 class MarkdownConverter:
     """A small custom converter that controls preservation and whitespace."""
@@ -26,6 +32,7 @@ class MarkdownConverter:
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url
         self._list_depth = 0
+        self._depth = 0
 
     def convert(self, soup: BeautifulSoup) -> str:
         root = soup.body or soup
@@ -38,6 +45,18 @@ class MarkdownConverter:
         return "".join(self._node(child) for child in tag.children)
 
     def _node(self, node: NavigableString | Tag) -> str:
+        if isinstance(node, Tag) and node.name.lower() in _SKIPPED_TAGS:
+            return ""
+        if isinstance(node, Tag) and self._depth >= _MAX_DEPTH:
+            # Deeper nesting would exhaust the stack: keep the text, drop the formatting.
+            return " " + " ".join(node.get_text(" ").split()) + " "
+        self._depth += 1
+        try:
+            return self._render(node)
+        finally:
+            self._depth -= 1
+
+    def _render(self, node: NavigableString | Tag) -> str:
         if isinstance(node, (Comment, Doctype, ProcessingInstruction, Declaration)):
             return ""
         if isinstance(node, NavigableString):
@@ -45,8 +64,6 @@ class MarkdownConverter:
         if not isinstance(node, Tag):
             return ""
         name = node.name.lower()
-        if name in {"script", "style", "template", "head", "noscript", "svg", "datalist"}:
-            return ""
         if name == "select":
             selected = node.find("option", selected=True)
             return selected.get_text(" ", strip=True) if selected else ""
@@ -168,7 +185,7 @@ class MarkdownConverter:
             indent = "  " * (self._list_depth - 1)
             lines.append(f"{indent}{marker} {content}")
             for child_list in nested:
-                nested_output = self._list(child_list, ordered=child_list.name == "ol").strip("\n")
+                nested_output = self._node(child_list).strip("\n")
                 if nested_output:
                     lines.append(nested_output)
         self._list_depth -= 1

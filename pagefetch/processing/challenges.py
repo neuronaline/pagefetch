@@ -6,6 +6,8 @@ import json
 import re
 from collections.abc import Mapping
 
+from ..constants import BLOCKED_STATUS_CODES
+
 # Multilingual interstitial phrases indicating an active challenge gate.
 STRONG_CHALLENGE_PHRASES: tuple[str, ...] = (
     "checking your browser",
@@ -192,10 +194,6 @@ _WAF_BYTE_STRINGS: tuple[str, ...] = tuple(
             "checking your browser",
             "verify you are human",
             *_CLOUDFLARE_BLOCK_PHRASES,
-            "akamai bot manager",
-            "perimeterx",
-            "datadome",
-            "kasada",
             "px-captcha",
             *_POW_MARKERS,
         )
@@ -216,6 +214,12 @@ WAF_CHALLENGE_HEADERS: frozenset[str] = frozenset(
         "x-vercel-mitigated",
     }
 )
+
+# Protected sites also carry these on ordinary pages: a signal only with a blocking status.
+_BLOCK_ONLY_WAF_HEADERS: frozenset[str] = frozenset(
+    {"x-datadome", "x-dd-b", "x-dd-type", "x-kpsdk-ct", "x-kpsdk-cd"}
+)
+_BLOCK_ONLY_WAF_MARKERS: tuple[bytes, ...] = (b"akamai bot manager", b"perimeterx", b"datadome", b"kasada")
 
 _NON_VISIBLE_HTML_RE = re.compile(
     r"<!--.*?-->|<(?:script|style|title|noscript)\b[^>]*>.*?</(?:script|style|title|noscript)>",
@@ -283,7 +287,10 @@ def has_waf_challenge_header(
     if not headers:
         return False
     lowered = {str(k).lower(): str(v).lower() for k, v in headers.items()}
-    if any(h in lowered for h in WAF_CHALLENGE_HEADERS):
+    signals = WAF_CHALLENGE_HEADERS
+    if status_code not in BLOCKED_STATUS_CODES:
+        signals = signals - _BLOCK_ONLY_WAF_HEADERS
+    if any(h in lowered for h in signals):
         return True
     if "caf" in lowered or "x-ncbi-captcha" in lowered.get("vary", ""):
         return True
@@ -293,14 +300,19 @@ def has_waf_challenge_header(
 def looks_like_waf_challenge(
     content: bytes,
     headers: Mapping[str, str] | None = None,
+    *,
+    status_code: int | None = None,
 ) -> bool:
     """Return True when *content* or *headers* carry WAF challenge markers."""
-    if has_waf_challenge_header(headers):
+    if has_waf_challenge_header(headers, status_code=status_code):
         return True
     if not content:
         return False
+    markers = WAF_CHALLENGE_MARKERS
+    if status_code in BLOCKED_STATUS_CODES:
+        markers += _BLOCK_ONLY_WAF_MARKERS
     head = content[:8192].lower()
-    return any(marker in head for marker in WAF_CHALLENGE_MARKERS)
+    return any(marker in head for marker in markers)
 
 
 def detect_challenge_provider(
@@ -313,7 +325,7 @@ def detect_challenge_provider(
     hdrs = {str(k).lower(): str(v).lower() for k, v in (headers or {}).items()}
     sample = (html or "")[:65536].lower()
     server = hdrs.get("server", "")
-    is_block_status = status_code in {403, 429}
+    is_block_status = status_code in BLOCKED_STATUS_CODES
     bare_body = _is_empty_or_bare_shell(sample)
 
     if (

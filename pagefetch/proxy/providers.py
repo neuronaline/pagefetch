@@ -366,7 +366,7 @@ def inject_session_id_for(
     )
 
 
-def make_domain_session(domain: str, salt: str = "") -> str:
+def make_domain_session(domain: str) -> str:
     """Return a session ID for *domain* (sticky: one exit per domain per epoch).
 
     Hex strings are a safe subset of the alphanumeric session-ID grammar
@@ -378,8 +378,6 @@ def make_domain_session(domain: str, salt: str = "") -> str:
     parts = [domain, _PROCESS_SESSION_SEED]
     if epoch:
         parts.append(f"e{epoch}")
-    if salt:
-        parts.append(salt)
     token = ":".join(parts)
     return hashlib.sha256(token.encode()).hexdigest()[:12]
 

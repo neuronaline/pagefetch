@@ -6,6 +6,7 @@ import asyncio
 import fnmatch
 import logging
 import random
+import re
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -30,44 +31,74 @@ _SELECTOR_ONLY_METHODS: dict[str, str] = {
 _SELECTOR_REQUIRED_ACTIONS: frozenset[str] = frozenset(
     (*_SELECTOR_ONLY_METHODS, "fill", "type", "select")
 )
+# ``@12-3f9ac1`` / ``#12-3f9ac1``; the code is optional only so a bare number gets a clear error.
+_REF_RE = re.compile(r"^[@#](\d+)(?:-([0-9a-f]{6}))?$")
+
+
+class ActionTargetChanged(Exception):
+    """No element on the page matches the identity code of a reference."""
+
+
+def _missing_code_error(number: str | int) -> ValueError:
+    return ValueError(
+        f"@{number} has no identity code; use the full reference from the page structure, "
+        f"for example @{number}-3f9ac1"
+    )
 
 
 def _split_selector_value(rest: str) -> tuple[str, str] | None:
-    """Split ``selector=value`` or ``selector:value``, returning ``None`` if no separator exists."""
-    for sep in ("=", ":"):
-        if sep in rest:
-            selector, value = rest.split(sep, 1)
-            return selector.strip(), value.strip()
-    return None
+    """Split ``selector=value`` or ``selector:value``, returning ``None`` if no separator exists.
+
+    Separators inside brackets, parentheses and quotes belong to the selector. ``=`` wins over
+    ``:``, so that pseudo-classes such as ``li:nth-of-type(2)=x`` stay whole.
+    """
+    found: dict[str, int] = {}
+    depth = 0
+    quote = ""
+    for index, char in enumerate(rest):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char in "[(":
+            depth += 1
+        elif char in "])":
+            depth -= 1
+        elif char in "=:" and depth <= 0:
+            found.setdefault(char, index)
+    cut = found.get("=", found.get(":"))
+    if cut is None:
+        return None
+    return rest[:cut].strip(), rest[cut + 1 :].strip()
 
 
 def parse_action(spec: str) -> PageAction:
-    """Parse shorthand action strings like 'click:#btn', 'fill:#q=hello', 'fill:#user:admin', 'wait:2s'."""
+    """Parse shorthand action strings like 'click:#btn', 'fill:#q=hello', 'fill?:#user:admin', 'wait:2s'.
+
+    ``type?:...`` makes any action optional. A trailing ``?`` does so only for actions without
+    a value, so that a value may end with a question mark.
+    """
     spec = spec.strip()
     if spec.startswith("{"):
         import json as _json
 
         return PageAction.from_dict(_json.loads(spec))
 
-    optional = False
-    if spec.endswith("?"):
-        optional = True
-        spec = spec[:-1].strip()
-
-    if ":" not in spec:
-        action_type = spec.strip().lower()
-        if action_type not in VALID_ACTION_TYPES:
-            raise ValueError(f"Unknown action type: {action_type!r}. Must be one of {sorted(VALID_ACTION_TYPES)}")
-        return PageAction(type=action_type, optional=optional)
-
-    action_type, rest = spec.split(":", 1)
-    action_type = action_type.strip().lower()
+    head, separator, rest = spec.partition(":")
+    action_type = head.strip().lower()
     rest = rest.strip()
-
+    optional = action_type.endswith("?")
+    if optional:
+        action_type = action_type[:-1].strip()
     if action_type not in VALID_ACTION_TYPES:
         raise ValueError(f"Unknown action type: {action_type!r}. Must be one of {sorted(VALID_ACTION_TYPES)}")
+    if not separator:
+        return PageAction(type=action_type, optional=optional)
 
-    if action_type in {"click", "check", "uncheck", "hover", "wait_for_selector"}:
+    if action_type in _SELECTOR_ONLY_METHODS:
+        if rest.endswith("?"):
+            optional, rest = True, rest[:-1].strip()
         return PageAction(type=action_type, selector=rest, optional=optional)
 
     if action_type in {"fill", "type", "select"}:
@@ -81,10 +112,7 @@ def parse_action(spec: str) -> PageAction:
             return PageAction(type=action_type, selector=split[0], value=split[1], optional=optional)
         return PageAction(type=action_type, selector=None, value=rest, optional=optional)
 
-    if action_type in {"wait", "scroll", "evaluate"}:
-        return PageAction(type=action_type, value=rest, optional=optional)
-
-    return PageAction(type=action_type, selector=rest, optional=optional)
+    return PageAction(type=action_type, value=rest, optional=optional)
 
 
 def normalize_actions(
@@ -106,29 +134,41 @@ def normalize_actions(
     for action in normalized:
         if action.type.lower() not in VALID_ACTION_TYPES:
             raise ValueError(f"Unknown action type: {action.type!r}. Must be one of {sorted(VALID_ACTION_TYPES)}")
+        # Refused before any page is loaded. ``#12`` may be a literal id, so it waits for the page.
+        selector = action.selector
+        if isinstance(selector, int):
+            raise _missing_code_error(selector)
+        if isinstance(selector, str) and selector.strip().startswith("@") and selector.strip()[1:].isdigit():
+            raise _missing_code_error(selector.strip()[1:])
     return normalized
 
 
 async def resolve_selector(page: Any, selector: str | int | None) -> str | None:
-    """Resolve target selector, translating action_id numbers or @N / #N references to CSS selectors."""
+    """Resolve a selector, translating ``@N-code`` references to the element with that code."""
     if selector is None:
         return None
     if isinstance(selector, int):
-        return f'[data-pf-action-id="{selector}"]'
+        raise _missing_code_error(selector)
 
     sel_str = str(selector).strip()
-    if sel_str.startswith("@") and sel_str[1:].isdigit():
-        action_num = int(sel_str[1:])
-        return f'[data-pf-action-id="{action_num}"]'
-
-    if sel_str.startswith("#") and sel_str[1:].isdigit():
-        action_num = int(sel_str[1:])
-        has_literal_id = False
-        if page is not None:
-            has_literal_id = await page.evaluate(f"() => !!document.getElementById('{sel_str[1:]}')")
-        return f'[id="{sel_str[1:]}"]' if has_literal_id else f'[data-pf-action-id="{action_num}"]'
-
-    return sel_str
+    match = _REF_RE.match(sel_str)
+    if match is None:
+        return sel_str
+    number, code = match.groups()
+    if sel_str.startswith("#") and await page.evaluate(
+        "(id) => !!document.getElementById(id)", sel_str[1:]
+    ):
+        return f'[id="{sel_str[1:]}"]'
+    if code is None:
+        raise _missing_code_error(number)
+    # Number again each time: an earlier action may have changed the page.
+    await page.evaluate(_JS_TAG_INTERACTIVE_ELEMENTS)
+    target = f'[data-pf-code="{code}"]'
+    if not await page.evaluate("(s) => !!document.querySelector(s)", target):
+        raise ActionTargetChanged(
+            f"no element matches {sel_str}: the page no longer has the element the reference was made for"
+        )
+    return target
 
 
 async def execute_page_actions(
@@ -144,24 +184,6 @@ async def execute_page_actions(
     if warnings is None:
         warnings = []
     results: list[ActionResult] = []
-
-    # Tag interactive elements once if any action targets an action ID reference
-    needs_action_ids = any(
-        isinstance(a.selector, int)
-        or (
-            isinstance(a.selector, str)
-            and (
-                a.selector.startswith("@")
-                or (a.selector.startswith("#") and a.selector[1:].isdigit())
-            )
-        )
-        for a in actions
-    )
-    if needs_action_ids and page is not None:
-        try:
-            await page.evaluate(_JS_TAG_INTERACTIVE_ELEMENTS)
-        except Exception as exc:
-            logger.debug("Failed to tag interactive elements on page: %s", exc)
 
     for idx, action in enumerate(actions, 1):
         start_t = time.perf_counter()
@@ -295,7 +317,7 @@ async def execute_page_actions(
             else:
                 failure = TransportFailure(
                     FetchErrorInfo(
-                        "action_failed",
+                        "action_target_changed" if isinstance(exc, ActionTargetChanged) else "action_failed",
                         f"Action #{idx} ({action.type}) failed: {err_msg}",
                         False,
                         type(exc).__name__,

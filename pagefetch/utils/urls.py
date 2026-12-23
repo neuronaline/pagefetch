@@ -54,6 +54,8 @@ def _ip_is_unsafe(ip_str: str) -> bool:
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        # Shared address space (100.64.0.0/10) is neither private nor global.
+        or not ip.is_global
     )
 
 
@@ -76,9 +78,6 @@ def _default_resolve_host_ips(hostname: str) -> list[str]:
 def resolve_host_ips(hostname: str) -> list[str]:
     """Public DNS-resolution hook."""
     return _default_resolve_host_ips(hostname)
-
-
-_DEFAULT_RESOLVE_HOOK = resolve_host_ips
 
 
 def _precheck_host_safety(hostname: str, *, resolve_dns: bool) -> bool | str:
@@ -113,10 +112,9 @@ async def async_is_safe_host(hostname: str, *, resolve_dns: bool = True) -> bool
     verdict = _precheck_host_safety(hostname, resolve_dns=resolve_dns)
     if isinstance(verdict, bool):
         return verdict
-    if resolve_host_ips is _DEFAULT_RESOLVE_HOOK:
-        cached = _DNS_CACHE.get(verdict)
-        if cached is not None:
-            return not any(_ip_is_unsafe(ip) for ip in cached) if cached else True
+    cached = _DNS_CACHE.get(verdict)
+    if cached is not None:
+        return not any(_ip_is_unsafe(ip) for ip in cached)
     return await asyncio.to_thread(is_safe_host, verdict, resolve_dns=True)
 
 

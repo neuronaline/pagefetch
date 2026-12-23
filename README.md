@@ -39,6 +39,7 @@ Python 3.11–3.13, backed by the corresponding upstream Camoufox browser artifa
 - [CLI Usage](#cli-usage)
 - [Caching](#caching)
 - [Proxy Support](#proxy-support)
+- [Paid Challenge Solver](#paid-challenge-solver)
 - [Non-HTML Content](#non-html-content)
 - [Configuration Reference](#configuration-reference)
 - [Development](#development)
@@ -106,9 +107,19 @@ async with PageFetch() as client:
 
 PageFetch incorporates strict Server-Side Request Forgery (SSRF) defense across navigation and browser route interception:
 
-- **Restricted Targets**: Any attempt to fetch private networks (e.g. `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback addresses (`127.0.0.0/8`, `localhost`), link-local IPs, multicast ranges, or cloud provider metadata endpoints (`169.254.169.254`) is rejected immediately with an `invalid_url` error.
+- **Restricted Targets**: Any attempt to fetch private networks (e.g. `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback addresses (`127.0.0.0/8`, `localhost`), link-local IPs, multicast ranges, or cloud provider metadata endpoints (`169.254.169.254`) is rejected immediately with an `invalid_url` error. The range shared by carriers (`100.64.0.0/10`) is restricted too.
+- **Testing against local servers**: `PageFetchConfig(allow_private_network=True)` turns the address checks off and logs a warning. Never use it for addresses you did not write yourself.
 - **Browser Route Interception**: Camoufox browser instances intercept page-level and subresource network routes to block access to restricted hosts and internal IP ranges.
 - **Opt-in Runtime Installs**: Dynamic browser binary download at runtime is disabled by default (`PAGEFETCH_AUTO_INSTALL=0`) unless explicitly enabled.
+
+---
+
+### What leaves your machine, and where to
+
+- **Your headers go to the target only.** `headers` are sent to the target's own origin (and its `https` form after an upgrade from `http`); only `Accept`, `Accept-Language`, `User-Agent`, `Referer`, `DNT`, `Sec-GPC`, `Cache-Control` and `Pragma` are sent everywhere. A redirect of the page to another site carries none of them; after a redirect within the site the page is opened a second time, with them.
+  The browser does not let a redirect of an image, script or XHR call, of a page opened later by a script or a click, or of an `http` address it upgrades itself be intercepted: those can carry your headers along, and `warnings` then names the host and the headers.
+- **Invalid TLS certificates are accepted**: the page is loaded and `warnings` says why the certificate is invalid, and whether your headers or cookies were sent over that connection.
+- **The proxy can be left out.** If the proxy refuses the connection, and for `.gov` / `.mil` addresses with a residential proxy, the page is loaded directly, from your own IP address. `proxy_provider` is then `"none"` and `warnings` says so.
 
 ---
 
@@ -211,7 +222,7 @@ client = PageFetch(
     raise_on_error=False,      # Raise PageFetchError instead of returning error result
     headers={},                # Default extra headers sent on every request
     cookies={},                # Default cookies / CookiePool source
-    solver="auto",             # "auto" | "none" | "capsolver" | "2captcha" | sequence
+    solver=None,               # Paid solver, off by default: "auto" | "capsolver" | "2captcha" | sequence
 )
 
 # Advanced concurrency, timeout, retry, proxy session, and browser tuning
@@ -220,7 +231,7 @@ config = PageFetchConfig(
     proxy="byteful",
     concurrency=4,             # Max parallel browser contexts
     cache_path=None,           # Custom SQLite cache path (None = platform default)
-    timeout=45.0,              # Per-page timeout (seconds)
+    timeout=45.0,              # Time budget per page (seconds), see below
     retries=2,                 # Retry on browser/challenge failure
     max_content_size=25 * 1024 * 1024,  # Max response body bytes (25 MiB)
     confidence_threshold=0.80, # Min confidence for challenge/completeness checks
@@ -239,6 +250,21 @@ client = PageFetch(config=config)
 client = PageFetch.from_yaml("config.yaml")
 ```
 
+### Configuration files
+
+In YAML, `${NAME}` reads an environment variable and `${NAME:default}` gives it a
+default. An undefined variable without a default stops the loading; `${NAME:}`
+allows an empty value. A value that is a single placeholder becomes a number, boolean
+or null when written plainly (`30`, `true`, `null`), so `timeout: ${TIMEOUT:30}` is a
+number; anything else, such as `no` or `0123`, stays text, and so does every value under
+`headers` and `cookies`.
+
+`timeout` covers the loading of one page, retries included. The clock starts once a
+browser slot is free and the browser is running: waiting behind other addresses and
+starting the browser (limited to 60 seconds) are not counted. An automatic
+installation (`PAGEFETCH_AUTO_INSTALL=1`) has its own limits and happens first.
+A `404`/`410` with little text is not retried, and a short `200` page is retried once.
+
 ### Methods
 
 **`fetch(url, *, structure=False, screenshot="none", screenshot_format="png", proxy=None, headers=None, cookies=None, actions=None, capture_xhr=False, expand=None, use_cache=True, cache_ttl=None, raise_on_error=None) → FetchResult`**
@@ -251,7 +277,7 @@ Fetch a single URL through Camoufox. Keyword arguments override client-level def
 
 **`fetch_many(urls, *, structure=False, screenshot="none", screenshot_format="png", proxy=None, ..., use_cache=True, cache_ttl=None, raise_on_error=None) → list[FetchResult]`**
 
-Fetch multiple URLs concurrently. Deduplicates identical inputs, preserves original ordering, and isolates failures across URLs.
+Fetch multiple URLs concurrently. Deduplicates identical inputs, preserves original ordering, and isolates failures across URLs. Every address gets its result in the list: `raise_on_error` does not apply here. An invalid `proxy`, `proxy_country` or `cache_ttl` raises `ValueError` before anything is loaded.
 
 **`clear_cache(*, expired_only=False) → int`**
 
@@ -302,7 +328,7 @@ class FetchResult:
     screenshot: bytes | None         # PNG/JPEG screenshot bytes (when requested)
     screenshot_format: str | None    # "png" or "jpeg"
     fetch_method: str | None    # "browser", "pdf", "docx", "csv", "json", "xml", or "text"
-    proxy_provider: str         # "none", "custom", "decodo", or "byteful"
+    proxy_provider: str         # What the page was loaded through: "none", "custom", "decodo", or "byteful"
     content_confidence: float | None  # 0.0–1.0 completeness score (1.0 for non-HTML documents)
     from_cache: bool            # Was this served from cache?
     duration_ms: float | None   # Total fetch duration
@@ -313,6 +339,42 @@ class FetchResult:
     xhr_responses: list[CapturedXHR] | None      # Captured background XHR/fetch payloads
     sections: list[ExpandedSection] | None       # Static or dynamically expanded tab sections
 ```
+
+### Hidden text
+
+Text a visitor cannot see (collapsed blocks, transparent, off-screen or zero-size text)
+can carry instructions aimed at whatever reads the page. Cleaning still removes short hidden
+snippets; the hidden text it keeps stays in the output, marked:
+`[hidden: …]` around a phrase, `[Hidden on the page]` … `[End of hidden text]` around a
+block. `hidden_text="drop"` returns visible text only. Tabs and panels that a visible control opens count as visible.
+
+Detection does not cover text in the background colour, text covered by other elements,
+1 px text kept for screen readers, or text that an animation makes transparent. Treat
+page content as untrusted either way.
+
+A page with neither text nor markdown is a failure (`empty_content`, retryable). Results
+with a `content_confidence` below 0.25 are not cached, and a request for a screenshot
+always loads the page.
+
+### Interactions
+
+With `structure=True`, `result.structure.interactive` lists the elements an action can
+target (at most 2000), each with a `ref` such as `12-3f9ac1`. Use it as `@<ref>`:
+
+```python
+page = await client.fetch(url, structure=True)
+button = next(e for e in page.structure.interactive if e.name == "Add to cart")
+result = await client.fetch(url, actions=[f"click:@{button.ref}", "wait:2s"])
+```
+
+The second part of a reference identifies the element, so it still points at the same one
+when the page gained or lost others. If no element matches, the action fails with
+`action_target_changed`. A number alone (`click:@12`) is refused.
+
+The short form is `type:selector` or `type:selector=value` (`fill:input[name="q"]=text`,
+`press:Enter`, `wait:500ms`). To make a step optional, write `fill?:#q=text`; for actions
+without a value a trailing `?` works too (`click:#close?`). Once actions have run, a fetch
+is never retried automatically, so nothing is submitted twice.
 
 ### Serialization
 
@@ -360,6 +422,10 @@ pagefetch https://example.com --format raw --screenshot full --screenshot-format
 # Save output to a file
 pagefetch https://example.com -o output.md
 
+# A batch with -o keeps finished results in <output>.partial.jsonl until it completes
+# (one left by an interrupted run is kept; the next run uses <output>.partial2.jsonl)
+pagefetch urls.txt --format json -o results.json
+
 # Process multiple URLs from a file
 pagefetch urls.txt --format json
 
@@ -403,6 +469,7 @@ pagefetch https://example.com --debug
 | `--cookie COOKIE` / `--cookie-file PATH` | `cookies` / `cookie_file` |
 | `--action ACTION` | `actions` (repeatable interaction spec) |
 | `--capture-xhr [PATTERN]` | `capture_xhr` |
+| `--solver SPEC` / `--solver-timeout DURATION` / `--max-solver-calls N` | `solver` / `solver_timeout` / `max_solver_calls` |
 | `--include-html` | `FetchResult.json(include_html=…)` |
 | `--screenshot {none,viewport,full}` | `PageFetch.fetch(screenshot=…)` |
 | `--screenshot-format {png,jpeg}` | `PageFetch.fetch(screenshot_format=…)` |
@@ -477,6 +544,33 @@ Credentials are never exposed in result objects, logs, or cache keys.
 
 ---
 
+## Paid Challenge Solver
+
+PageFetch never calls a paid service unless you ask for it. To turn solving on, set
+`solver` to `"auto"`, `"capsolver"`, `"2captcha"` or a list in fallback order, and
+export the matching key:
+
+```bash
+export CAPSOLVER_API_KEY=...   # and/or TWOCAPTCHA_API_KEY
+pagefetch https://example.com --solver auto --max-solver-calls 5
+```
+
+```python
+client = PageFetch(config=PageFetchConfig(solver="auto", max_solver_calls=5))
+```
+
+- **Cost:** the service bills every solve. `max_solver_calls` limits the calls made
+  over the lifetime of one client; without it there is no limit.
+- **When it runs:** on a challenge page once free retries are used up or none fit
+  in the remaining time. A solve may run past `timeout`, up to `solver_timeout`.
+- **What the service receives:** the page address (query string included) and the
+  widget's site key and parameters. For a Cloudflare challenge, CapSolver also receives the page
+  HTML, the browser's user agent and your **proxy address with its username and
+  password**.
+
+A `custom_solver` callable of your own runs without any of these settings;
+`solver="none"` disables it too.
+
 ## Non-HTML Content
 
 | Content Type | Detection | Extraction |
@@ -504,7 +598,7 @@ Non-HTML content is captured directly from inline browser responses or native at
 | `cache_enabled` | `bool` | `True` | Enable SQLite disk cache |
 | `cache_ttl` | `str \| int` | `"24h"` | Cache time-to-live |
 | `cache_path` | `str \| Path` | *platform default* | Custom SQLite cache file path |
-| `timeout` | `float` | `45.0` | Browser page load timeout in seconds |
+| `timeout` | `float` | `45.0` | Time budget per page in seconds; waiting for a slot and browser start are not counted |
 | `retries` | `int` | `2` | Automatic retries on browser/challenge failures |
 | `max_content_size` | `int` | `25 MiB` | Maximum response body in bytes |
 | `confidence_threshold` | `float` | `0.80` | Minimum confidence score for challenge/completeness scoring |
@@ -521,13 +615,18 @@ Non-HTML content is captured directly from inline browser responses or native at
 | `max_scroll_height` | `int` | `150000` | Maximum main-window scroll height (pixels) |
 | `cookie_file` | `str \| Path \| None` | `None` | Optional Netscape `cookies.txt` or Cookie header list file |
 | `cookie_cooldown` | `float \| int \| str` | `120.0` | Base cooldown seconds for blocked cookie profiles |
-| `headers` | `dict[str, str]` | `{}` | Default request headers (credential headers stay origin-scoped) |
+| `headers` | `dict[str, str]` | `{}` | Default request headers, sent to the target's origin only (general browser headers everywhere) |
+| `hidden_text` | `str` | `"mark"` | `"mark"` keeps invisible text and marks it, `"drop"` returns visible text only |
+| `solver` | `str \| list \| None` | `None` | Paid challenge solver, off by default (see above) |
+| `solver_timeout` | `float \| str` | `120.0` | Seconds a single solve may take |
+| `max_solver_calls` | `int \| None` | `None` | Limit of solver calls per client |
+| `custom_solver` | `callable \| None` | `None` | Your own solver |
+| `allow_private_network` | `bool` | `False` | Turns SSRF protection off, for tests against local servers |
 | `cookies` | `Any` | `{}` | Default cookies or `CookiePool` source |
 | `raise_on_error` | `bool` | `False` | Raise `PageFetchError` on failure instead of returning error result |
 | `screenshot_max_bytes` | `int` | `50 MiB` | Maximum allowed screenshot byte size |
 | `max_requests` | `int` | `50` | Max requests served before recycling the browser process |
 | `idle_ttl` | `float \| str \| None` | `180.0` | Idle seconds before closing an unused browser process |
-| `pre_check_byte_margin` | `float` | `1.5` | Multiplicative margin for browser pre-render size checks |
 
 ---
 

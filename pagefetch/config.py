@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import math
 import os
 import re
@@ -15,6 +17,8 @@ from platformdirs import user_cache_path
 from .constants import VALID_CLEANING_LEVELS, VALID_PROXIES
 from .utils.durations import parse_duration
 
+logger = logging.getLogger("pagefetch.config")
+
 VALID_SOLVERS = frozenset({"auto", "none", "capsolver", "2captcha"})
 VALID_BLOCK_LEVELS = frozenset({"minimal", "balanced", "aggressive"})
 VALID_SESSION_ROTATION = frozenset({"sticky", "rotate"})
@@ -22,6 +26,7 @@ VALID_STEALTH_LEVELS = frozenset({"off", "balanced", "max"})
 VALID_SCREENSHOT_MODES = frozenset({"none", "viewport", "full"})
 VALID_SCREENSHOT_FORMATS = frozenset({"png", "jpeg"})
 VALID_OUTPUT_FORMATS = frozenset({"markdown", "json", "html", "structure", "raw"})
+VALID_HIDDEN_TEXT_MODES = frozenset({"mark", "drop"})
 
 # Stealth presets override multiple individual options in one shot.
 # Explicit field values always take precedence over the preset defaults.
@@ -49,17 +54,38 @@ _STEALTH_PRESETS: dict[str, dict[str, object]] = {
 _ENV_VAR_RE = re.compile(r"\$\{(\w+)(?::([^}]*))?\}")
 
 
-def _interpolate_env(value: Any) -> Any:
-    """Recursively substitute ``${VAR}`` and ``${VAR:default}`` in strings."""
+# What a lone placeholder is converted to. YAML's other spellings (``no``, ``0123``, ``1:30``) are
+# as likely to be text, so they stay the text that was given.
+_PLAIN_SCALAR_RE = re.compile(r"true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?", re.IGNORECASE)
+
+# Fields whose values are text whatever they look like: a header ``1.10`` must not become ``1.1``.
+_TEXT_FIELDS = frozenset({"headers", "cookies"})
+
+
+def _interpolate_env(value: Any, *, convert: bool = True) -> Any:
+    """Recursively substitute ``${VAR}`` and ``${VAR:default}`` in strings.
+
+    With *convert*, a value that is one placeholder may become a number, a boolean or ``None``.
+    """
     if isinstance(value, str):
         def _replace(m: re.Match[str]) -> str:
             var, default = m.group(1), m.group(2)
-            return os.getenv(var, default if default is not None else m.group(0))
-        return _ENV_VAR_RE.sub(_replace, value)
+            resolved = os.getenv(var, default)
+            if resolved is None:
+                raise ValueError(
+                    f"configuration uses ${{{var}}}, which is not set; define it "
+                    f"or give a default such as ${{{var}:value}}"
+                )
+            return resolved
+
+        resolved = _ENV_VAR_RE.sub(_replace, value)
+        if convert and _ENV_VAR_RE.fullmatch(value) and _PLAIN_SCALAR_RE.fullmatch(resolved):
+            return json.loads(resolved.lower())
+        return resolved
     if isinstance(value, dict):
-        return {k: _interpolate_env(v) for k, v in value.items()}
+        return {k: _interpolate_env(v, convert=convert and k not in _TEXT_FIELDS) for k, v in value.items()}
     if isinstance(value, list):
-        return [_interpolate_env(v) for v in value]
+        return [_interpolate_env(v, convert=convert) for v in value]
     return value
 
 
@@ -213,6 +239,8 @@ class PageFetchConfig:
     # Exit country when the target has no ccTLD and no PROXY_COUNTRY env override; "any" = random pool.
     proxy_country: str = "us"
     cleaning_level: Literal["minimal", "standard", "maximum"] = "standard"
+    # Text the page hides from visitors: kept and marked, or left out of markdown and text.
+    hidden_text: Literal["mark", "drop"] = "mark"
     concurrency: int = 4
     cache_enabled: bool = True
     cache_ttl: int | str = 86400
@@ -234,16 +262,18 @@ class PageFetchConfig:
     screenshot_max_bytes: int = 50 * 1024 * 1024
     max_requests: int = 50
     idle_ttl: float | int | str | None = 180.0
-    pre_check_byte_margin: float = 1.5
     max_scroll_steps: int = 25
     max_scroll_height: int = 150_000
     expand: bool = True
     cookie_file: Path | str | None = None
     cookie_cooldown: float | int | str = 120.0
-    solver: str | Sequence[str] = "auto"
+    # ``None``: no paid provider (a ``custom_solver`` still runs); ``"auto"`` or a name opts in.
+    solver: str | Sequence[str] | None = None
     solver_timeout: float | int | str = 120.0
     max_solver_calls: int | None = None
     custom_solver: Callable[[Any], Any] | None = None
+    # Turns off both SSRF guards (address check and browser PAC policy) for local development.
+    allow_private_network: bool = False
     headers: dict[str, str] | Sequence[str] | None = field(default_factory=dict)
     cookies: Any = field(default_factory=dict)
     _cookie_profiles: tuple[Any, ...] = field(default=(), init=False, repr=False, compare=False)
@@ -259,6 +289,7 @@ class PageFetchConfig:
             object.__setattr__(self, "proxy_url", self.proxy_url.strip() or None)
         object.__setattr__(self, "proxy_country", normalize_proxy_country(self.proxy_country))
         _validate_enum(self.cleaning_level, VALID_CLEANING_LEVELS, "cleaning_level")
+        _validate_enum(self.hidden_text, VALID_HIDDEN_TEXT_MODES, "hidden_text")
         _validate_enum(self.stealth_level, VALID_STEALTH_LEVELS, "stealth_level")
 
         # Resolve stealth-coupled options (preset defaults yield to explicit values).
@@ -283,14 +314,6 @@ class PageFetchConfig:
 
         if self.cookies is None:
             object.__setattr__(self, "cookies", {})
-        elif isinstance(self.cookies, dict) and not type(self.cookies).__module__.startswith(
-            "http.cookies"
-        ):
-            object.__setattr__(
-                self,
-                "cookies",
-                {str(k).strip(): str(v).strip() for k, v in self.cookies.items()},
-            )
         pool = parse_cookie_pool(self.cookies, cookie_file=norm_cookie_file)
         object.__setattr__(self, "_cookie_profiles", pool.profiles)
 
@@ -379,15 +402,6 @@ class PageFetchConfig:
                 error_message="request_pacing must be a non-negative finite number",
             ),
         )
-        object.__setattr__(
-            self,
-            "pre_check_byte_margin",
-            _validate_finite_float(
-                self.pre_check_byte_margin,
-                min_value=1.0,
-                error_message="pre_check_byte_margin must be a finite number >= 1.0",
-            ),
-        )
 
         if not all(
             isinstance(value, bool)
@@ -397,10 +411,12 @@ class PageFetchConfig:
                 self.humanize,
                 self.block_images,
                 self.expand,
+                self.allow_private_network,
             )
         ):
             raise ValueError(
-                "cache_enabled, block_images, humanize, expand, and raise_on_error must be booleans"
+                "cache_enabled, block_images, humanize, expand, raise_on_error, and "
+                "allow_private_network must be booleans"
             )
 
         _validate_enum(self.block_level, VALID_BLOCK_LEVELS, "block_level")
@@ -409,7 +425,8 @@ class PageFetchConfig:
             raise ValueError("accept_language must be a non-empty string")
         object.__setattr__(self, "accept_language", self.accept_language.strip())
 
-        object.__setattr__(self, "solver", _normalize_solver_spec(self.solver))
+        if self.solver is not None:
+            object.__setattr__(self, "solver", _normalize_solver_spec(self.solver))
         if self.custom_solver is not None and not callable(self.custom_solver):
             raise ValueError("custom_solver must be callable or None")
 
@@ -425,7 +442,13 @@ class PageFetchConfig:
         import yaml
 
         with open(path, encoding="utf-8-sig") as fh:
-            raw: dict[str, Any] = yaml.safe_load(fh) or {}
+            try:
+                raw: dict[str, Any] = yaml.safe_load(fh) or {}
+            except yaml.YAMLError as exc:
+                # The parser's own message quotes the file, which may hold secrets.
+                mark = getattr(exc, "problem_mark", None)
+                where = f"{path}, line {mark.line + 1}" if mark else str(path)
+                raise ValueError(f"invalid YAML in {where}: {getattr(exc, 'problem', 'syntax error')}") from None
 
         resolved = _interpolate_env(raw)
         if not isinstance(resolved, dict):
@@ -440,6 +463,9 @@ class PageFetchConfig:
             flat["stealth_level"] = "off"
         if flat.get("solver") is False:
             flat["solver"] = "none"
+        # Removed in 1.1: old files still load.
+        if flat.pop("pre_check_byte_margin", None) is not None:
+            logger.warning("pre_check_byte_margin was removed and is ignored; delete it from %s", path)
 
         init_fields = {
             name

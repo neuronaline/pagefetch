@@ -66,17 +66,12 @@ class SQLiteCache:
         if not ver_row or ver_row[0] < SCHEMA_VERSION:
             await self._db.execute("DROP TABLE IF EXISTS fetch_cache")
 
-    async def get(self, key: str, *, requested_screenshot: bool = False) -> FetchResult | None:
+    async def get(self, key: str) -> FetchResult | None:
         """Return the cached result for *key*, or ``None`` when the key is missing
         or the cached entry has expired.
 
         Expired entries are automatically deleted from the database before
         returning ``None``.
-
-        When ``requested_screenshot=True`` and the cached payload had no
-        screenshot (screenshots are never persisted; see :meth:`set`), a
-        warning is appended to the returned result so callers can re-fetch
-        with ``use_cache=False`` if they need one.
         """
         if self._db is None:
             raise RuntimeError("cache has not been started")
@@ -100,10 +95,6 @@ class SQLiteCache:
         result.from_cache = True
         if not result.fetch_method:
             result.fetch_method = "cache"
-        if requested_screenshot and result.screenshot is None:
-            result.warnings.append(
-                "Screenshot is not cached; pass use_cache=False to re-fetch."
-            )
         return result
 
     async def set(self, key: str, result: FetchResult, ttl: int) -> None:

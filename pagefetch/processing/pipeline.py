@@ -17,10 +17,18 @@ from ..models import FetchErrorInfo, FetchResult
 from ..utils.headers import header_value
 from .detector import ConfidenceReport
 from .html import process_html
-from .non_html import DOCUMENT_PROCESSORS, MissingOptionalDependency
+from .non_html import (
+    DOCUMENT_PROCESSORS,
+    DocumentTooLarge,
+    MissingOptionalDependency,
+    process_docx,
+)
 from .sections import pop_section_attrs, render_clean_raw_html, restore_section_attrs
-from .structure import extract_structure
+from .structure import INTERNAL_PAGE_ATTRS, extract_structure
 
+
+# The parser writes a value that holds double quotes in single quotes.
+_INTERNAL_ATTR_RE = re.compile(rf'''\s+(?:{"|".join(sorted(INTERNAL_PAGE_ATTRS))})=(?:"[^"]*"|'[^']*')''')
 
 _META_CHARSET_RE = re.compile(
     rb"""<meta\s+[^>]*?(?:charset\s*=\s*['"]?([a-zA-Z0-9_\-]+)|content\s*=\s*['"][^'"]*?charset=\s*['"]?([a-zA-Z0-9_\-]+))""",
@@ -309,6 +317,7 @@ def build_html_result(
     proxy: str,
     method: str,
     cleaning_level: str = "standard",
+    hidden_text: str = "mark",
     response_headers: Mapping[str, str] | None = None,
     soup: BeautifulSoup | None = None,
     confidence: ConfidenceReport | None = None,
@@ -319,14 +328,15 @@ def build_html_result(
     if soup is not None:
         saved_section_attrs = pop_section_attrs(soup)
         try:
-            clean_raw_html = str(soup) if saved_section_attrs else html
             structure = extract_structure(soup, final_url) if include_structure else None
+            clean_raw_html = str(soup) if saved_section_attrs else html
         finally:
             if saved_section_attrs:
                 restore_section_attrs(saved_section_attrs)
     else:
         clean_raw_html = render_clean_raw_html(html, None)
         structure = extract_structure(clean_raw_html, final_url) if include_structure else None
+    clean_raw_html = _INTERNAL_ATTR_RE.sub("", clean_raw_html)
 
     try:
         processed = process_html(
@@ -336,6 +346,7 @@ def build_html_result(
             soup=soup,
             confidence=confidence,
             cleaning_level=cleaning_level,
+            hidden_text=hidden_text,
         )
     except Exception as exc:
         raise TransportFailure(
@@ -429,6 +440,8 @@ def build_non_html_result(
     url: str,
     response: DocumentPayload,
     proxy: str,
+    *,
+    max_content_size: int,
 ) -> FetchResult | None:
     """Dispatch a classified non-HTML document response to its FetchResult builder."""
     spec = _NON_HTML_SPECS.get(kind)
@@ -436,7 +449,15 @@ def build_non_html_result(
     if spec is None or processor is None:
         return None
     try:
-        doc = processor(response.content, response.encoding)
+        doc = (
+            process_docx(response.content, max_content_size)
+            if kind == "docx"
+            else processor(response.content, response.encoding)
+        )
+    except DocumentTooLarge as exc:
+        raise TransportFailure(
+            FetchErrorInfo("content_too_large", str(exc), False, type(exc).__name__)
+        ) from exc
     except MissingOptionalDependency as exc:
         raise TransportFailure(
             FetchErrorInfo("missing_dependency", str(exc), False, type(exc).__name__)

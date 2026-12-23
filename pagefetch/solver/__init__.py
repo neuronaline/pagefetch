@@ -37,6 +37,7 @@ def _build_provider(name: str, api_key: str) -> SolverProvider:
 def resolve_solver_chain(config: PageFetchConfig) -> SolverChain:
     """Resolve active :class:`SolverChain` from ``PageFetchConfig`` and env keys.
 
+    - ``solver=None`` (the default) uses no paid provider; only a ``custom_solver`` runs.
     - ``solver="none"`` disables challenge solving unconditionally.
     - ``solver="auto"`` activates whichever of ``capsolver`` -> ``2captcha`` have
       non-empty env keys; silently inactive when neither is set.
@@ -49,6 +50,10 @@ def resolve_solver_chain(config: PageFetchConfig) -> SolverChain:
         return SolverChain(providers=(), custom_solver=None, timeout=float(config.solver_timeout), budget=budget)
 
     providers: list[SolverProvider] = []
+    if spec is None:
+        return SolverChain(
+            providers=(), custom_solver=config.custom_solver, timeout=float(config.solver_timeout), budget=budget
+        )
     if spec == "auto":
         for name in ("capsolver", "2captcha"):
             key = os.getenv(_PROVIDER_ENV_VARS[name], "").strip()

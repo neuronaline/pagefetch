@@ -9,7 +9,8 @@ from typing import Any
 
 from ..config import PageFetchConfig
 from ..cookies import CookieSession
-from ..models import FetchResult
+from ..exceptions import TransportFailure
+from ..models import FetchErrorInfo, FetchResult
 from ..processing.pipeline import (
     DocumentPayload,
     build_non_html_result,
@@ -53,9 +54,11 @@ class TransportManager:
         self.browser_semaphore = asyncio.Semaphore(config.concurrency)
         self._browser_fetchers: dict[str, BrowserFetcher] = {}
         self._browser_init_lock = asyncio.Lock()
+        self._closed = False
 
     async def close(self) -> None:
         """Close all pooled browser processes concurrently with a per-browser timeout."""
+        self._closed = True
         await asyncio.gather(
             *(
                 self._close_resource(browser.close, timeout=_BROWSER_CLOSE_TIMEOUT)
@@ -80,7 +83,7 @@ class TransportManager:
             logger.warning("resource cleanup failed: %s", type(exc).__name__)
 
     def resolve_proxy_url(
-        self, provider: str, url: str, salt: str = "", proxy_country: str | None = None
+        self, provider: str, url: str, proxy_country: str | None = None
     ) -> str | None:
         """Return the per-request proxy URL for *provider* under current rotation policy."""
         if provider == "none":
@@ -111,7 +114,7 @@ class TransportManager:
         session_id = (
             make_random_session()
             if self.config.session_rotation == "rotate"
-            else make_domain_session(domain, salt=salt)
+            else make_domain_session(domain)
         )
         return inject_session_id_for(
             provider,
@@ -134,11 +137,10 @@ class TransportManager:
         self,
         provider: str,
         url: str,
-        salt: str = "",
         proxy_country: str | None = None,
     ) -> tuple[ProxySettings, BrowserFetcher]:
         """Return ``(ProxySettings, BrowserFetcher)`` for *provider*, initializing lazily."""
-        proxy_url = self.resolve_proxy_url(provider, url, salt=salt, proxy_country=proxy_country)
+        proxy_url = self.resolve_proxy_url(provider, url, proxy_country=proxy_country)
         # Bypassed targets (.gov/.mil) must use the direct browser process rather
         # than inheriting a proxied BrowserFetcher's global browser proxy config.
         fetcher_key = provider if proxy_url else "none"
@@ -149,6 +151,11 @@ class TransportManager:
         async with self._browser_init_lock:
             fetcher = self._browser_fetchers.get(fetcher_key)
             if fetcher is None:
+                # A fetch outliving close() must not start a browser nobody would stop.
+                if self._closed:
+                    raise TransportFailure(
+                        FetchErrorInfo("client_closed", "PageFetch client has been closed", False)
+                    )
                 fetcher = self._new_browser_fetcher(proxy)
                 self._browser_fetchers[fetcher_key] = fetcher
         return proxy, fetcher
@@ -204,7 +211,9 @@ class TransportManager:
             response.url = target_url
             return None
 
-        doc_result = build_non_html_result(kind, url, payload, proxy)
+        doc_result = build_non_html_result(
+            kind, url, payload, proxy, max_content_size=self.config.max_content_size
+        )
         if doc_result is not None:
             cookie_session.finalize(success=True)
             if response.screenshot:

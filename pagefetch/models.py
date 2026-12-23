@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from dataclasses import KW_ONLY, asdict, dataclass, fields, is_dataclass, replace
+from dataclasses import KW_ONLY, asdict, dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -150,6 +150,15 @@ VALID_ACTION_TYPES: frozenset[str] = frozenset(
 )
 
 
+def _with_unit(duration: Any, unit: str) -> Any:
+    """Append *unit* to a bare number; ``None`` and text that names a unit are returned as given."""
+    try:
+        float(duration)
+    except (TypeError, ValueError):
+        return duration
+    return f"{duration}{unit}"
+
+
 @dataclass(slots=True, init=False)
 class PageAction:
     type: str
@@ -175,6 +184,9 @@ class PageAction:
     ) -> None:
         self.type = type
         self.selector = selector
+        # Named units are kept: a bare number would be read as seconds or milliseconds by its size.
+        seconds = _with_unit(seconds, "s")
+        milliseconds = _with_unit(milliseconds, "ms")
         self.value = next(
             (
                 candidate
@@ -250,6 +262,8 @@ class StructureNode:
     unique_selector: str = ""
     interactive: bool = False
     action_id: int | None = None
+    # ``<number>-<identity code>``: the reference an action takes as ``@<ref>``.
+    action_ref: str | None = None
 
     def to_dict(self, *, compact: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {"tag": self.tag}
@@ -276,6 +290,8 @@ class StructureNode:
             payload["interactive"] = True
             if self.action_id is not None:
                 payload["action_id"] = self.action_id
+            if self.action_ref is not None:
+                payload["action_ref"] = self.action_ref
         if self.children:
             payload["children"] = [child.to_dict(compact=compact) for child in self.children]
         return payload
@@ -292,7 +308,19 @@ class StructureNode:
             unique_selector=data.get("unique_selector", data.get("path", "")),
             interactive=bool(data.get("interactive", False)),
             action_id=data.get("action_id"),
+            action_ref=data.get("action_ref"),
         )
+
+
+@dataclass(slots=True)
+class InteractiveElement:
+    """An element an action can target, listed regardless of the tree limits."""
+
+    ref: str
+    tag: str
+    role: str
+    name: str
+    selector: str
 
 
 @dataclass(slots=True)
@@ -366,6 +394,7 @@ class PageStructure:
     truncated: bool
     node_count: int
     max_depth: int
+    interactive: list[InteractiveElement] = field(default_factory=list)
 
     def to_dict(self, *, compact: bool = False) -> dict[str, Any]:
         """Serialize a PageStructure, mapping ``async_`` back to ``async``."""
@@ -401,6 +430,7 @@ class PageStructure:
             "truncated": self.truncated,
             "node_count": self.node_count,
             "max_depth": self.max_depth,
+            "interactive": [asdict(item) for item in self.interactive],
         }
 
     @classmethod
@@ -430,6 +460,7 @@ class PageStructure:
             truncated=bool(data.get("truncated", False)),
             node_count=int(data.get("node_count", 0)),
             max_depth=int(data.get("max_depth", 0)),
+            interactive=[InteractiveElement(**item) for item in data.get("interactive", [])],
         )
 
 

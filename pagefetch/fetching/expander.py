@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urldefrag
 
 from ..processing.challenges import EXPANDER_CHALLENGE_GUARD_SELECTOR
-from ..processing.sections import RawExpandedSection, fingerprint_text
+from ..processing.sections import TAB_PANEL_CLASS_RE, RawExpandedSection, fingerprint_text
 from .readiness import JS_UNLOCK_SCROLL_FN, await_network_drain, wait_for_stability
 
 logger = logging.getLogger("pagefetch.fetching.expander")
@@ -40,7 +40,15 @@ async def _wait_after_interaction(
 
 _CHALLENGE_GUARD_JSON = json.dumps(EXPANDER_CHALLENGE_GUARD_SELECTOR)
 
-_JS_NEUTRALIZE_OVERLAYS = f"""() => {{
+# Class and id words of consent banners and popups known by name.
+_BANNER_WORDS = (
+    r"onetrust|cybotcookiebot|cookiebot|didomi|klaro|qc-cmp|usercentrics|trustarc|fc-consent|efilli|kvkk"
+    r"|cookie[-_\s]?(?:banner|consent|modal|popup|dialog|bar|overlay|notice)"
+    r"|consent[-_\s]?(?:banner|modal|popup|overlay|dialog|bar)|gdpr[-_\s]?(?:banner|modal|consent|overlay)"
+    r"|ccpa[-_\s]?banner|newsletter[-_\s]?(?:modal|popup|overlay)"
+)
+
+_JS_NEUTRALIZE_OVERLAYS = f"""(namedOnly) => {{
     const body = document.body;
     const docEl = document.documentElement;
     if (!body || !docEl) return {{dismissed: 0, unlocked: false}};
@@ -49,7 +57,8 @@ _JS_NEUTRALIZE_OVERLAYS = f"""() => {{
         return {{dismissed: 0, unlocked: false}};
     }}
 
-    const overlayRe = /(?:^|[-_\\s])(onetrust|cybotcookiebot|cookiebot|didomi|klaro|qc-cmp|usercentrics|trustarc|fc-consent|efilli|kvkk|cookie[-_\\s]?(?:banner|consent|modal|popup|dialog|bar|overlay|notice)|consent[-_\\s]?(?:banner|modal|popup|overlay|dialog|bar)|gdpr[-_\\s]?(?:banner|modal|consent|overlay)|ccpa[-_\\s]?banner|newsletter[-_\\s]?(?:modal|popup|overlay)|modal[-_\\s]?backdrop)(?:$|[-_\\s])/i;
+    const namedBannerRe = /(?:^|[-_\\s])({_BANNER_WORDS})(?:$|[-_\\s])/i;
+    const overlayRe = /(?:^|[-_\\s])({_BANNER_WORDS}|modal[-_\\s]?backdrop)(?:$|[-_\\s])/i;
     const safeDismissRe = /^(?:×|✕|✖|x|close|dismiss|reject(?:\\s+all)?|decline|only\\s+necessary|essential\\s+only|continue\\s+without\\s+accepting|kapat|reddet|tümünü\\s+reddet|yalnızca\\s+zorunlu|sadece\\s+gerekli|zorunlu\\s+çerezler)$/i;
     const safeAriaRe = /(?:^|\\b)(close|dismiss|kapat|reddet|reject|decline)(?:\\b|$)/i;
 
@@ -68,7 +77,8 @@ _JS_NEUTRALIZE_OVERLAYS = f"""() => {{
         const st = window.getComputedStyle(el);
         const isFloating = st.position === 'fixed' || st.position === 'sticky' || (parseInt(st.zIndex || '0', 10) >= 50 && st.position !== 'static');
 
-        if (!overlayRe.test(ident) && !(isModal && isFloating)) continue;
+        // After the caller's actions only banners known by name go: a dialog they opened stays.
+        if (namedOnly ? !namedBannerRe.test(ident) : (!overlayRe.test(ident) && !(isModal && isFloating))) continue;
         if (el.querySelector('main, article, [role="main"], nav a[href]')) {{
             if ((el.innerText || '').length > 1200) continue;
         }}
@@ -93,6 +103,8 @@ _JS_NEUTRALIZE_OVERLAYS = f"""() => {{
             const area = el.offsetWidth * el.offsetHeight;
             const vpArea = Math.max(1, window.innerWidth * window.innerHeight);
             if (isFloating || area > vpArea * 0.12) {{
+                // Hidden by us, not by the page. A property the page's own scripts and markup cannot set.
+                el.__pfDismissed = true;
                 el.style.setProperty('display', 'none', 'important');
                 el.style.setProperty('visibility', 'hidden', 'important');
                 el.style.setProperty('pointer-events', 'none', 'important');
@@ -119,12 +131,89 @@ _JS_NEUTRALIZE_OVERLAYS = f"""() => {{
 }}"""
 
 
-async def neutralize_overlays_and_unlock_scroll(page: Any) -> None:
+async def neutralize_overlays_and_unlock_scroll(page: Any, *, named_only: bool = False) -> None:
     """Dismiss non-content consent/popup overlays and release CSS scroll locks."""
     try:
-        await page.evaluate(_JS_NEUTRALIZE_OVERLAYS)
+        await page.evaluate(_JS_NEUTRALIZE_OVERLAYS, named_only)
     except Exception as exc:
         logger.debug("Overlay neutralization skipped: %s", exc)
+
+
+# Marks the outermost elements below ``root`` whose text a visitor does not see. It tests each
+# element's own style, so the inside of a closed tab panel is still checked although the panel
+# itself is not marked.
+_JS_MARK_HIDDEN_HELPER = r"""const markHidden = (root) => {
+    for (const el of root.querySelectorAll('[data-pf-hidden]')) el.removeAttribute('data-pf-hidden');
+
+    // What a visible control can open is not hidden from the visitor.
+    const controlled = new Set();
+    for (const c of document.querySelectorAll('[aria-controls], [role="tab"], [data-toggle], [data-bs-toggle]')) {
+        if (!c.checkVisibility({opacityProperty: true, visibilityProperty: true})) continue;
+        const href = c.getAttribute('href') || '';
+        const refs = [c.getAttribute('aria-controls'), c.getAttribute('data-target'),
+            c.getAttribute('data-bs-target'), href.startsWith('#') ? href : ''];
+        for (const ref of refs) {
+            for (const id of (ref || '').split(/\s+/)) if (id) controlled.add(id.replace(/^#/, ''));
+        }
+    }
+    const panelClass = new RegExp(__TAB_PANEL_CLASS__, 'i');
+    const isTabPanel = (el) => el.getAttribute('role') === 'tabpanel' || el.hasAttribute('data-tab-panel')
+        || el.hasAttribute('data-tab-content') || panelClass.test(el.getAttribute('class') || '');
+    const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'SELECT', 'IFRAME', 'CANVAS', 'VIDEO', 'AUDIO', 'OBJECT']);
+    const showsChild = (el) => Array.from(el.querySelectorAll('*')).some(
+        (d) => d.textContent.trim() && getComputedStyle(d).visibility === 'visible');
+    const sizesChild = (el) => Array.from(el.querySelectorAll('*')).some(
+        (d) => d.textContent.trim() && parseFloat(getComputedStyle(d).fontSize) > 0);
+    // Text scrolled out of a box is one scroll away, not hidden.
+    const scrolledAway = (el) => {
+        for (let a = el.parentElement; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
+            if (a.scrollTop || a.scrollLeft) return true;
+        }
+        return false;
+    };
+
+    // ``excused``: invisible only because a closed panel around the element is.
+    const isHidden = (el, st, excused) => {
+        if (st.display === 'none' || st.contentVisibility === 'hidden') return true;
+        if (parseFloat(st.opacity) === 0) return true;
+        if (st.visibility !== 'visible' && !excused) return !showsChild(el);
+        if (parseFloat(st.fontSize) === 0) return !sizesChild(el);
+        const r = el.getBoundingClientRect();
+        if (!r.width && !r.height) return false;
+        // Headers that slide away on scroll are fixed or sticky: only those may sit above the page.
+        const offPage = r.right + window.scrollX <= 0
+            || (r.bottom + window.scrollY <= 0 && st.position !== 'fixed' && st.position !== 'sticky');
+        return offPage && !scrolledAway(el);
+    };
+
+    let marked = 0;
+    const walk = (el, excused) => {
+        for (const child of el.children) {
+            if (SKIP.has(child.tagName.toUpperCase()) || child.__pfDismissed) continue;
+            const st = getComputedStyle(child);
+            const invisible = st.visibility !== 'visible';
+            const openable = (child.id && controlled.has(child.id)) || isTabPanel(child);
+            if (!openable && isHidden(child, st, excused) && child.textContent.trim()) {
+                child.setAttribute('data-pf-hidden', '');
+                marked++;
+            } else {
+                walk(child, invisible && (openable || excused));
+            }
+        }
+    };
+    walk(root, getComputedStyle(root).visibility !== 'visible');
+    return marked;
+};""".replace("__TAB_PANEL_CLASS__", json.dumps(TAB_PANEL_CLASS_RE.pattern))
+
+_JS_MARK_HIDDEN_TEXT = "() => {\n" + _JS_MARK_HIDDEN_HELPER + "\nreturn document.body ? markHidden(document.body) : 0;\n}"
+
+
+async def mark_hidden_text(frame: Any) -> None:
+    """Mark hidden text on a page or frame before its HTML is captured."""
+    try:
+        await frame.evaluate(_JS_MARK_HIDDEN_TEXT)
+    except Exception as exc:
+        logger.debug("Hidden text marking skipped: %s", exc)
 
 
 _IN_DOM_HREF_JS = r"""const isInDomHref = (href) => {
@@ -564,6 +653,8 @@ _JS_SNAPSHOT_ACTIVE_PANEL = f"""(args) => {{
     if (!panel) return null;
     panel.setAttribute('data-pf-active-panel', '1');
     panel.setAttribute('data-pf-panel-group', groupId);
+    {_JS_MARK_HIDDEN_HELPER}
+    markHidden(panel);
     const hasDisclosures = !!panel.querySelector(
         'details:not([open]), [aria-expanded="false"], button, [role="button"], a, [class*="clamp"]'
     );

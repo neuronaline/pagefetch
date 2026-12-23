@@ -11,25 +11,31 @@
 confidence_threshold: 0.80
 
 # How aggressively to strip non-content DOM before extraction.
-#   minimal  — only universally safe rules (display:none, hidden, 1×1 pixels)
+#   minimal  — only universally safe rules (empty hidden elements, 1×1 pixels)
 #   standard — also drops cookie banners, ad slots, tracking pixels (default)
 #   maximum  — additionally removes nav, asides, site chrome, and
 #              explicit comments / share / related blocks
 cleaning_level: standard
 
+# Text a visitor cannot see: "mark" keeps it as [hidden: …], "drop" returns visible text only.
+# hidden_text: mark
+
 # ── Browser (Camoufox) ──────────────────────────────────────
 concurrency: 4
-timeout: 45.0               # seconds
+timeout: 45.0               # seconds per page; waiting and browser start not counted
 retries: 2
+
+# Paid challenge solver, off by default (billed per solve; see README).
+#   auto | capsolver | 2captcha | [capsolver, 2captcha] | none
+# Keys are read from CAPSOLVER_API_KEY / TWOCAPTCHA_API_KEY.
+# solver: auto
+# max_solver_calls: 5
 max_content_size: 26214400  # 25 MiB in bytes
 
-# Maximum bytes for ``extract(screenshot=…)`` captures. Oversized
+# Maximum bytes for ``fetch(screenshot=…)`` captures. Oversized
 # screenshots are discarded with a warning. Comment in to override the
 # 50 MiB default.
 # screenshot_max_bytes: 52428800
-
-# Multiplicative byte margin over max_content_size for browser pre-render checks
-# pre_check_byte_margin: 1.5
 
 # Number of requests served by a browser process before recycling (default: 50)
 # max_requests: 50

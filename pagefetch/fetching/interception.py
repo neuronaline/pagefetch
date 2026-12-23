@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -11,8 +10,9 @@ from urllib.parse import urlsplit
 
 from ..models import CapturedXHR
 from ..processing.challenges import CHALLENGE_DOMAINS, CHALLENGE_PATH_PREFIXES
+from ..processing.non_html import parse_json
 from ..processing.pipeline import is_unsupported_binary_response, parse_content_type
-from ..utils.headers import CREDENTIAL_HEADERS, header_value
+from ..utils.headers import GENERAL_HEADERS, header_value
 from ..utils.urls import _precheck_host_safety, async_is_safe_host, registrable_host
 from .actions import matches_xhr_pattern
 
@@ -99,12 +99,25 @@ class PageNetworkTracker:
         has_proxy: bool,
         capture_xhr: bool | str | Sequence[str] = False,
         screenshot: bool = False,
-        strip_cross_origin_credentials: bool = False,
+        headers: Mapping[str, str] | None = None,
+        warnings: list[str] | None = None,
         max_content_size: int | None = None,
+        allow_private_network: bool = False,
     ) -> None:
+        self._allow_private_network = allow_private_network
         self._main_site = registrable_host(target_url)
         self._target_origin = _origin_tuple(target_url)
-        self._strip_cross_origin_credentials = strip_cross_origin_credentials
+        # ``headers`` are the page-level headers; the private ones may only reach the target.
+        self._all_headers = dict(headers or {})
+        self._private_headers = {
+            k.lower(): v for k, v in self._all_headers.items() if k.lower() not in GENERAL_HEADERS
+        }
+        self._public_headers = {
+            k: v for k, v in self._all_headers.items() if k.lower() in GENERAL_HEADERS
+        }
+        self._headers_withdrawn = False
+        self.warnings = warnings if warnings is not None else []
+        self._pending_header_tasks: set[asyncio.Task[Any]] = set()
         self._max_content_size = max_content_size
         self._has_proxy = has_proxy
         self._capture_xhr = capture_xhr
@@ -159,7 +172,7 @@ class PageNetworkTracker:
 
     def cancel_pending(self) -> None:
         """Cancel any unfinished XHR or SSRF verification tasks."""
-        for task in (*self.pending_xhr_tasks, *self._pending_ssrf_tasks):
+        for task in (*self.pending_xhr_tasks, *self._pending_ssrf_tasks, *self._pending_header_tasks):
             if not task.done():
                 task.cancel()
 
@@ -169,7 +182,7 @@ class PageNetworkTracker:
             await asyncio.gather(*list(self._pending_ssrf_tasks), return_exceptions=True)
         if self.ssrf_blocked_url:
             return self.ssrf_blocked_url
-        if final_url and final_url.startswith(("http://", "https://")):
+        if final_url and not self._allow_private_network and final_url.startswith(("http://", "https://")):
             host = (urlsplit(final_url).hostname or "").lower()
             if host and not await async_is_safe_host(host, resolve_dns=not self._has_proxy):
                 self.ssrf_blocked_url = final_url
@@ -178,9 +191,57 @@ class PageNetworkTracker:
 
     async def finalize_xhr(self) -> list[CapturedXHR] | None:
         """Await pending XHR body captures and return collected payloads if non-empty."""
-        if self.pending_xhr_tasks:
-            await asyncio.gather(*list(self.pending_xhr_tasks), return_exceptions=True)
+        pending = (*self.pending_xhr_tasks, *self._pending_header_tasks)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         return self.captured_xhr or None
+
+    def _is_target(self, url: str) -> bool:
+        """True for the target's own origin, or its https form after an upgrade from http."""
+        origin, target = _origin_tuple(url), self._target_origin
+        if origin == target:
+            return True
+        return bool(target and target[0] == "http" and target[2] == 80 and origin == ("https", target[1], 443))
+
+    def headers_lost_on(self, response: Any) -> bool:
+        """True when a redirect stayed on the target, so its final page arrived without the headers."""
+        return bool(
+            self._private_headers
+            and response is not None
+            and response.request.redirected_from is not None
+            and self._is_target(response.url)
+        )
+
+    async def rearm_headers(self) -> None:
+        """Put the headers back on the page for one more navigation to the target."""
+        await self._page.set_extra_http_headers(self._all_headers)
+        self._headers_withdrawn = False
+
+    def _warn(self, message: str) -> None:
+        if message not in self.warnings:
+            self.warnings.append(message)
+
+    def _inspect_redirect_headers(self, request: Any) -> None:
+        url = getattr(request, "url", "") or ""
+        if not self._private_headers or _origin_tuple(url) is None or self._is_target(url):
+            return
+        host = urlsplit(url).hostname or ""
+        is_page = request.resource_type == "document" and request.frame == getattr(self._page, "main_frame", None)
+        task = asyncio.get_running_loop().create_task(self._report_sent_headers(request, host, is_page))
+        self._pending_header_tasks.add(task)
+        task.add_done_callback(self._pending_header_tasks.discard)
+
+    async def _report_sent_headers(self, request: Any, host: str, is_page: bool) -> None:
+        """Redirects of later requests keep headers added per request: report what actually went out."""
+        try:
+            sent = await request.all_headers()
+        except Exception:
+            return
+        leaked = sorted(name for name, value in self._private_headers.items() if sent.get(name) == value)
+        if leaked:
+            self._warn(f"Headers you passed ({', '.join(leaked)}) were sent to {host} through a redirect.")
+        elif is_page:
+            self._warn(f"The page redirected to {host}; the headers you passed were not sent there.")
 
     async def _verify_redirect_dns(self, host: str, req_url: str) -> None:
         if not await async_is_safe_host(host, resolve_dns=not self._has_proxy):
@@ -203,7 +264,7 @@ class PageNetworkTracker:
                 self.abort_event.set()
             return
         req_host = (urlsplit(req_url).hostname or "").lower()
-        if not req_host:
+        if not req_host or self._allow_private_network:
             return
         verdict = _precheck_host_safety(req_host, resolve_dns=not self._has_proxy)
         if verdict is False:
@@ -224,6 +285,7 @@ class PageNetworkTracker:
         self.last_activity = time.monotonic()
         if getattr(request, "redirected_from", None) is not None:
             self._inspect_redirect_request(request)
+            self._inspect_redirect_headers(request)
 
     def _on_request_finished(self, _request: Any) -> None:
         self.active = max(0, self.active - 1)
@@ -288,7 +350,7 @@ class PageNetworkTracker:
             text = body_bytes.decode("utf-8", errors="replace")
             if "application/json" in ct or "+json" in ct:
                 try:
-                    body_val: Any = json.loads(text)
+                    body_val: Any = parse_json(text)
                 except Exception:
                     body_val = text
             else:
@@ -372,24 +434,45 @@ class PageNetworkTracker:
             if is_blocked_type or is_tracker or external_frame or external_script:
                 await route.abort()
                 return
-            if req_host and not await async_is_safe_host(req_host, resolve_dns=not self._has_proxy):
+            if (
+                req_host
+                and not self._allow_private_network
+                and not await async_is_safe_host(req_host, resolve_dns=not self._has_proxy)
+            ):
                 if is_main_doc and self.ssrf_blocked_url is None:
                     self.ssrf_blocked_url = request_url
                 await route.abort()
                 return
-            if (
-                self._strip_cross_origin_credentials
-                and _origin_tuple(request_url) != self._target_origin
-            ):
-                stripped_hdrs = {
-                    k: v
-                    for k, v in (await request.all_headers()).items()
-                    if not k.startswith(":")
-                    and k.lower() != "host"
-                    and k.lower() not in CREDENTIAL_HEADERS
-                }
-                await route.continue_(headers=stripped_hdrs)
-            else:
-                await route.continue_()
+            await self._continue_with_headers(route, request, is_main_doc)
         except Exception:
             pass
+
+    async def _continue_with_headers(self, route: Any, request: Any, is_main_doc: bool) -> None:
+        """Send the caller's private headers to the target only."""
+        if not self._private_headers:
+            await route.continue_()
+            return
+        to_target = self._is_target(request.url)
+        first_document = is_main_doc and not self._headers_withdrawn
+        if first_document:
+            # This request already carries the headers. Take them off the page before it goes out:
+            # the engine adds page-level headers again to every redirected request.
+            self._headers_withdrawn = True
+            await self._page.set_extra_http_headers(self._public_headers)
+        # Nothing to change: the first request already carries them, and once they are off the page
+        # a request to another origin goes out without them.
+        if (first_document and to_target) or (
+            not first_document and not to_target and self._headers_withdrawn
+        ):
+            await route.continue_()
+            return
+        headers = {
+            k: v
+            for k, v in (await request.all_headers()).items()
+            if not k.startswith(":") and k.lower() != "host"
+        }
+        if to_target:
+            headers.update(self._private_headers)
+        else:
+            headers = {k: v for k, v in headers.items() if k.lower() not in self._private_headers}
+        await route.continue_(headers=headers)

@@ -64,6 +64,19 @@ def _decode_text(content: bytes, encoding: str | None) -> tuple[list[str], str]:
     return ["Text decoded with UTF-8 replacement; some bytes were lost."], text
 
 
+def repair_surrogates(text: str) -> str:
+    """Join split surrogate pairs and replace lone halves: neither can be written as UTF-8."""
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def parse_json(text: str) -> Any:
+    """Parse JSON into values that can be written as UTF-8, whatever its ``\\u`` escapes spell."""
+    value = json.loads(text)
+    if "\\ud" not in text.lower():
+        return value
+    return json.loads(repair_surrogates(json.dumps(value, ensure_ascii=False)))
+
+
 def _format_gfm_table(
     rows: Sequence[Sequence[str]],
     *,
@@ -128,13 +141,13 @@ def process_pdf(content: bytes) -> ProcessedDocument:
     page_texts: list[str] = []
     for index, page in enumerate(reader.pages, 1):
         try:
-            raw_text = page.extract_text() or ""
+            raw_text = repair_surrogates(page.extract_text() or "")
         except Exception as exc:
             warnings.append(f"Failed extracting text on PDF page {index}: {exc}")
             continue
 
         normalized = raw_text.replace("\xad", "").replace("\r\n", "\n").replace("\r", "\n")
-        normalized = re.sub(r"(\w+)-\n(\w+)", r"\1\2", normalized)
+        normalized = re.sub(r"(?<=\w)-\n(?=\w)", "", normalized)
         text = normalized.strip()
         if text:
             page_texts.append(text)
@@ -143,7 +156,7 @@ def process_pdf(content: bytes) -> ProcessedDocument:
 
     raw_metadata = reader.metadata or {}
     metadata: dict[str, Any] = {
-        str(key).lstrip("/"): str(value) for key, value in raw_metadata.items() if value
+        str(key).lstrip("/"): repair_surrogates(str(value)) for key, value in raw_metadata.items() if value
     }
     metadata["page_count"] = len(reader.pages)
     title = metadata.get("Title")
@@ -258,7 +271,20 @@ def _docx_table(tbl_elem: Any, rels: dict[str, str]) -> tuple[str, str]:
     return table_md, "\n".join("\t".join(r) for r in raw_rows)
 
 
-def process_docx(content: bytes) -> ProcessedDocument:
+class DocumentTooLarge(ValueError):
+    """The unpacked parts of a document exceed the size limit."""
+
+
+_DOCX_PARTS = ("docProps/core.xml", "word/_rels/document.xml.rels", "word/document.xml")
+
+
+def _read_part(zf: zipfile.ZipFile, name: str) -> bytes:
+    # Reading exactly the stated size keeps the decompressor within the checked total.
+    with zf.open(name) as part:
+        return part.read(zf.getinfo(name).file_size)
+
+
+def process_docx(content: bytes, max_unpacked_size: int = 25 * 1024 * 1024) -> ProcessedDocument:
     """Extract structured Markdown and metadata from a DOCX (OpenXML) byte stream."""
     warnings: list[str] = []
     try:
@@ -270,11 +296,17 @@ def process_docx(content: bytes) -> ProcessedDocument:
         namelist = zf.namelist()
         if "word/document.xml" not in namelist:
             raise ValueError("Invalid DOCX format: missing word/document.xml")
+        parts = [zf.getinfo(name) for name in _DOCX_PARTS if name in namelist]
+        # Other methods cannot be unpacked piece by piece, so their size cannot be bounded.
+        if any(info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for info in parts):
+            raise ValueError("Invalid DOCX archive: unsupported compression method")
+        if sum(info.file_size for info in parts) > max_unpacked_size:
+            raise DocumentTooLarge("unpacked document exceeds maximum content size")
 
         metadata: dict[str, Any] = {}
         if "docProps/core.xml" in namelist:
             try:
-                core_root = etree.fromstring(zf.read("docProps/core.xml"))
+                core_root = etree.fromstring(_read_part(zf, "docProps/core.xml"))
                 for xpath, key in _DOCX_CORE_FIELDS:
                     elem = core_root.find(xpath, CORE_NS)
                     if elem is not None and elem.text:
@@ -285,7 +317,7 @@ def process_docx(content: bytes) -> ProcessedDocument:
         rels: dict[str, str] = {}
         if "word/_rels/document.xml.rels" in namelist:
             try:
-                rels_root = etree.fromstring(zf.read("word/_rels/document.xml.rels"))
+                rels_root = etree.fromstring(_read_part(zf, "word/_rels/document.xml.rels"))
                 for rel in rels_root:
                     r_id = rel.attrib.get("Id")
                     target = rel.attrib.get("Target")
@@ -295,7 +327,7 @@ def process_docx(content: bytes) -> ProcessedDocument:
                 warnings.append(f"Failed parsing DOCX relationships: {exc}")
 
         try:
-            doc_root = etree.fromstring(zf.read("word/document.xml"))
+            doc_root = etree.fromstring(_read_part(zf, "word/document.xml"))
         except Exception as exc:
             raise ValueError(f"Failed parsing DOCX XML tree: {exc}") from exc
 
@@ -387,7 +419,7 @@ def process_json(content: bytes, encoding: str | None = None) -> ProcessedDocume
     metadata: dict[str, Any] = {"encoding": encoding or "utf-8"}
     title: str | None = None
     try:
-        parsed = json.loads(decoded)
+        parsed = parse_json(decoded)
     except Exception as exc:
         warnings.append(f"Malformed JSON: {exc}")
         return ProcessedDocument(None, f"```json\n{decoded}\n```", decoded, metadata, warnings)

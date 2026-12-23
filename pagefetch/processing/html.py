@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup, Comment, Doctype
 
 from ..models import ExpandedSection, ImageInfo, LinkInfo
 from .cleaner import (
+    apply_hidden_text,
     clean_html,
     is_hidden_tag,
     is_substantive_hidden_content,
@@ -63,6 +64,11 @@ def _primary_region_len(soup: BeautifulSoup) -> int:
     return len(" ".join(parts))
 
 
+def _plain_text(soup: BeautifulSoup) -> str:
+    root = soup.body if soup.body is not None else soup
+    return "\n".join(line.strip() for line in root.get_text("\n").splitlines() if line.strip())
+
+
 def process_html(
     html: str,
     base_url: str,
@@ -70,6 +76,7 @@ def process_html(
     soup: BeautifulSoup | None = None,
     confidence: ConfidenceReport | None = None,
     cleaning_level: Literal["minimal", "standard", "maximum"] = "standard",
+    hidden_text: Literal["mark", "drop"] = "mark",
 ) -> ProcessedHTML:
     """Extract a high-fidelity structured representation from HTML.
 
@@ -80,7 +87,8 @@ def process_html(
     tracking pixels, and redundant fallbacks; ``standard`` (default) additionally
     strips ads, consent banners, short ``aria-hidden`` chrome, navigation,
     sidebars, and site chrome; ``maximum`` also strips explicit comment,
-    sharing, and related/recommended blocks.
+    sharing, and related/recommended blocks. *hidden_text* marks or drops the blocks the
+    browser reported as hidden from visitors.
     """
     raw_soup = soup or BeautifulSoup(html, "lxml")
     title, metadata, warnings = extract_metadata(raw_soup, base_url, response_headers)
@@ -91,10 +99,7 @@ def process_html(
     images = extract_images(raw_soup, base_url)
     source_main_len = _primary_region_len(raw_soup)
     cleaned = clean_html(raw_soup, cleaning_level, copy=False, fallbacks_unwrapped=True)
-    sections = extract_sections(cleaned, base_url)
-    markdown = html_to_markdown(cleaned, base_url)
-    text_root = cleaned.body if cleaned.body is not None else cleaned
-    text = "\n".join(line.strip() for line in text_root.get_text("\n").splitlines() if line.strip())
+    text = _plain_text(cleaned)
     # Guard against boilerplate false positives deleting <main> or its wrapper.
     # Under "maximum", intentional removal of comments/related sections inside <main>
     # is expected, so only treat the primary region as lost when nearly wiped out.
@@ -107,10 +112,7 @@ def process_html(
     empty_after_clean = len(text) < 50 and confidence.score >= 0.40
     if cleaning_level != "minimal" and (empty_after_clean or main_lost):
         fallback_soup = clean_html(BeautifulSoup(html, "lxml"), "minimal", copy=False)
-        fallback_root = fallback_soup.body if fallback_soup.body is not None else fallback_soup
-        fallback_text = "\n".join(
-            line.strip() for line in fallback_root.get_text("\n").splitlines() if line.strip()
-        )
+        fallback_text = _plain_text(fallback_soup)
         fallback_recovers_main = (
             main_lost
             and _primary_region_len(fallback_soup) >= max(source_main_len * 0.5, cleaned_main_len * 1.5)
@@ -118,14 +120,26 @@ def process_html(
         )
         fallback_recovers_empty = empty_after_clean and len(fallback_text) >= max(100, len(text) * 3)
         if fallback_recovers_main or fallback_recovers_empty:
-            markdown = html_to_markdown(fallback_soup, base_url)
-            text = fallback_text
-            sections = extract_sections(fallback_soup, base_url)
+            cleaned = fallback_soup
             if fallback_recovers_main:
                 warnings.append(
                     f"{cleaning_level.capitalize()} cleaning removed most of the main content; "
                     "used minimal cleaning instead."
                 )
+    # After the cleaning decision, so hidden text never looks like lost or recovered content.
+    finish = apply_hidden_text(cleaned, hidden_text)
+    sections = [
+        ExpandedSection(
+            title=finish(section.title),
+            kind=section.kind,
+            markdown=finish(section.markdown),
+            text=finish(section.text),
+            html=section.html and finish(section.html),
+        )
+        for section in extract_sections(cleaned, base_url)
+    ]
+    markdown = finish(html_to_markdown(cleaned, base_url))
+    text = finish(_plain_text(cleaned))
     if not text.strip() and not markdown.strip() and confidence.score >= 0.20:
         reasons = tuple(dict.fromkeys((*confidence.reasons, "empty body after cleaning")))
         confidence = ConfidenceReport(
